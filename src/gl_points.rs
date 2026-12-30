@@ -1,0 +1,261 @@
+//! GPU drawing of the cloud's points: shaded balls with a per-pixel rainbow shimmer for every tag.
+//! Runs as an egui paint callback on the same OpenGL context egui draws with. If anything about it
+//! fails (old driver, compile error) the cloud falls back to the painted version.
+
+use eframe::egui_glow::glow::{self, HasContext};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Mutex;
+
+/// Floats per vertex: pos(2) uv(2) base rgba(4) misc(4: radius, phase, tag count, unused) tags 5*rgb(15).
+pub const FLOATS: usize = 27;
+pub const MAX_TAGS: usize = 5;
+
+#[derive(Default)]
+pub struct Shared {
+    state: Mutex<Option<Gpu>>,
+    /// 0 = not tried yet, 1 = working, 2 = failed (use the painted fallback)
+    pub status: AtomicU8,
+}
+
+impl Shared {
+    pub fn failed(&self) -> bool {
+        self.status.load(Ordering::Relaxed) == 2
+    }
+}
+
+struct Gpu {
+    program: glow::Program,
+    vao: Option<glow::VertexArray>,
+    vbo: glow::Buffer,
+    u_time: Option<glow::UniformLocation>,
+    u_size: Option<glow::UniformLocation>,
+    u_outline: Option<glow::UniformLocation>,
+    attribs: Vec<(u32, i32, i32)>, // location, components, float offset
+}
+
+/// One ball to draw (position in points, relative to the top-left of the callback rectangle).
+pub struct Ball {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub rgb: [f32; 3],
+    pub alpha: f32,
+    pub phase: f32,
+    pub tags: Vec<[f32; 3]>,
+}
+
+pub fn build_vertices(balls: &[Ball]) -> Vec<f32> {
+    let mut v = Vec::with_capacity(balls.len() * 6 * FLOATS);
+    for b in balls {
+        let h = b.radius + 1.5;
+        let k = h / b.radius.max(0.5);
+        let mut tags = [0.0f32; MAX_TAGS * 3];
+        for (i, t) in b.tags.iter().take(MAX_TAGS).enumerate() {
+            tags[i * 3..i * 3 + 3].copy_from_slice(t);
+        }
+        let n = b.tags.len().min(MAX_TAGS) as f32;
+        for (cx, cy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            v.extend_from_slice(&[b.x + cx * h, b.y + cy * h, cx * k, cy * k, b.rgb[0], b.rgb[1], b.rgb[2], b.alpha, b.radius, b.phase, n, 0.0]);
+            v.extend_from_slice(&tags);
+        }
+    }
+    v
+}
+
+const VERT: &str = r#"
+#if NEW_SHADER_INTERFACE
+    #define I in
+    #define O out
+#else
+    #define I attribute
+    #define O varying
+#endif
+#ifdef GL_ES
+    precision highp float;
+#endif
+uniform vec2 u_size;
+I vec2 a_pos;
+I vec2 a_uv;
+I vec4 a_base;
+I vec4 a_misc;
+I vec3 a_t0;
+I vec3 a_t1;
+I vec3 a_t2;
+I vec3 a_t3;
+I vec3 a_t4;
+O vec2 v_uv;
+O vec4 v_base;
+O vec4 v_misc;
+O vec3 v_t0;
+O vec3 v_t1;
+O vec3 v_t2;
+O vec3 v_t3;
+O vec3 v_t4;
+void main() {
+    gl_Position = vec4(2.0 * a_pos.x / u_size.x - 1.0, 1.0 - 2.0 * a_pos.y / u_size.y, 0.0, 1.0);
+    v_uv = a_uv; v_base = a_base; v_misc = a_misc;
+    v_t0 = a_t0; v_t1 = a_t1; v_t2 = a_t2; v_t3 = a_t3; v_t4 = a_t4;
+}
+"#;
+
+const FRAG: &str = r#"
+#ifdef GL_ES
+    precision highp float;
+#endif
+#if NEW_SHADER_INTERFACE
+    #define V in
+    out vec4 f_color;
+    #define gl_FragColor f_color
+#else
+    #define V varying
+#endif
+uniform float u_time;
+uniform vec3 u_outline;
+V vec2 v_uv;
+V vec4 v_base;
+V vec4 v_misc;
+V vec3 v_t0;
+V vec3 v_t1;
+V vec3 v_t2;
+V vec3 v_t3;
+V vec3 v_t4;
+
+vec3 hsv(float h, float s, float v) {
+    vec3 k = clamp(abs(fract(vec3(h) + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+    return v * mix(vec3(1.0), k, s);
+}
+
+// one tag: a soft rainbow band across the ball at the tag's own angle, drifting back and forth
+vec3 shimmer(vec3 col, vec3 tag, float t, float n, vec2 uv, float z) {
+    float phase = v_misc.y;
+    float ang = u_time * 0.55 + phase + t * 6.2831853 / max(n, 1.0) + t * 0.9;
+    vec2 dir = vec2(cos(ang), sin(ang));
+    float s = dot(uv, dir);
+    float c = 0.8 * sin(u_time * 0.9 + phase * 1.3 + t * 2.1);
+    float d = (s - c) / 0.46;
+    float band = exp(-d * d);
+    float hue = fract(s * 0.5 + u_time * 0.12 + t * 0.23 + phase * 0.1);
+    vec3 rainbow = hsv(hue, 0.75, 1.0);
+    vec3 bandcol = mix(tag, rainbow, 0.7);
+    return mix(col, bandcol, band * 0.85 * (0.5 + 0.5 * z));
+}
+
+void main() {
+    float r = length(v_uv);
+    float px = 1.0 / max(v_misc.x, 1.0);
+    float cover = 1.0 - smoothstep(1.0 - px * 1.2, 1.0, r);
+    if (cover <= 0.0) discard;
+    float z = sqrt(max(0.0, 1.0 - r * r));
+    vec3 n = vec3(v_uv, z);
+    vec3 L = normalize(vec3(-0.45, -0.55, 0.7));
+    float diff = max(dot(n, L), 0.0);
+    vec3 col = v_base.rgb * (0.74 + 0.36 * diff);
+    float n_tags = v_misc.z;
+    if (n_tags > 0.5) col = shimmer(col, v_t0, 0.0, n_tags, v_uv, z);
+    if (n_tags > 1.5) col = shimmer(col, v_t1, 1.0, n_tags, v_uv, z);
+    if (n_tags > 2.5) col = shimmer(col, v_t2, 2.0, n_tags, v_uv, z);
+    if (n_tags > 3.5) col = shimmer(col, v_t3, 3.0, n_tags, v_uv, z);
+    if (n_tags > 4.5) col = shimmer(col, v_t4, 4.0, n_tags, v_uv, z);
+    float spec = pow(max(dot(n, normalize(L + vec3(0.0, 0.0, 1.0))), 0.0), 28.0) * 0.3;
+    col += vec3(spec);
+    float ow = 1.6 * px;
+    float rim = smoothstep(1.0 - ow - px, 1.0 - ow, r);
+    col = mix(col, u_outline, rim);
+    float a = v_base.a * cover;
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0) * a, a);
+}
+"#;
+
+fn compile(gl: &glow::Context, kind: u32, src: &str) -> Result<glow::Shader, String> {
+    unsafe {
+        let s = gl.create_shader(kind)?;
+        gl.shader_source(s, src);
+        gl.compile_shader(s);
+        if gl.get_shader_compile_status(s) {
+            Ok(s)
+        } else {
+            Err(gl.get_shader_info_log(s))
+        }
+    }
+}
+
+fn init(gl: &glow::Context) -> Result<Gpu, String> {
+    use eframe::egui_glow::ShaderVersion;
+    let ver = ShaderVersion::get(gl);
+    let head = format!("{}\n#define NEW_SHADER_INTERFACE {}\n", ver.version_declaration(), ver.is_new_shader_interface() as i32);
+    unsafe {
+        let vs = compile(gl, glow::VERTEX_SHADER, &format!("{head}{VERT}"))?;
+        let fs = compile(gl, glow::FRAGMENT_SHADER, &format!("{head}{FRAG}"))?;
+        let program = gl.create_program()?;
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        gl.link_program(program);
+        if !gl.get_program_link_status(program) {
+            return Err(gl.get_program_info_log(program));
+        }
+        gl.detach_shader(program, vs);
+        gl.detach_shader(program, fs);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        let mut attribs = Vec::new();
+        let layout: [(&str, i32, i32); 9] = [("a_pos", 2, 0), ("a_uv", 2, 2), ("a_base", 4, 4), ("a_misc", 4, 8), ("a_t0", 3, 12), ("a_t1", 3, 15), ("a_t2", 3, 18), ("a_t3", 3, 21), ("a_t4", 3, 24)];
+        for (name, n, off) in layout {
+            let loc = gl.get_attrib_location(program, name).ok_or_else(|| format!("missing attribute {name}"))?;
+            attribs.push((loc, n, off));
+        }
+        let vbo = gl.create_buffer()?;
+        let vao = gl.create_vertex_array().ok();
+        Ok(Gpu {
+            u_time: gl.get_uniform_location(program, "u_time"),
+            u_size: gl.get_uniform_location(program, "u_size"),
+            u_outline: gl.get_uniform_location(program, "u_outline"),
+            program,
+            vao,
+            vbo,
+            attribs,
+        })
+    }
+}
+
+/// Draw the prepared vertices. Called from inside the paint callback, where the viewport is the view's rectangle.
+pub fn draw(shared: &Shared, gl: &glow::Context, verts: &[f32], size: [f32; 2], time: f32, outline: [f32; 3]) {
+    let mut guard = shared.state.lock().unwrap();
+    if guard.is_none() {
+        match init(gl) {
+            Ok(g) => {
+                *guard = Some(g);
+                shared.status.store(1, Ordering::Relaxed);
+            }
+            Err(e) => {
+                eprintln!("txtdeck: point shader unavailable, using painted points: {e}");
+                shared.status.store(2, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+    let Some(g) = guard.as_ref() else { return };
+    if verts.is_empty() {
+        return;
+    }
+    unsafe {
+        gl.use_program(Some(g.program));
+        gl.uniform_1_f32(g.u_time.as_ref(), time);
+        gl.uniform_2_f32(g.u_size.as_ref(), size[0], size[1]);
+        gl.uniform_3_f32(g.u_outline.as_ref(), outline[0], outline[1], outline[2]);
+        gl.bind_vertex_array(g.vao);
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(g.vbo));
+        let bytes = std::slice::from_raw_parts(verts.as_ptr() as *const u8, std::mem::size_of_val(verts));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
+        let stride = (FLOATS * 4) as i32;
+        for &(loc, n, off) in &g.attribs {
+            gl.enable_vertex_attrib_array(loc);
+            gl.vertex_attrib_pointer_f32(loc, n, glow::FLOAT, false, stride, off * 4);
+        }
+        gl.draw_arrays(glow::TRIANGLES, 0, (verts.len() / FLOATS) as i32);
+        for &(loc, _, _) in &g.attribs {
+            gl.disable_vertex_attrib_array(loc);
+        }
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        gl.bind_vertex_array(None);
+    }
+}

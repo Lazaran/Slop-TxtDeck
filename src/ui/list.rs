@@ -1,11 +1,13 @@
 //! List view: connected folders as a collapsible tree, every file one line.
 
 use super::{cat_color, chip_text_color, human_size, Theme};
+use crate::anim::{ease, tween};
 use crate::App;
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Rect, RichText, Sense, Stroke, Ui};
 use std::collections::{BTreeMap, HashMap};
 
-enum Row {
+#[derive(Clone)]
+pub enum Row {
     Folder { path: String, name: String, depth: usize, count: usize, open: bool },
     File { idx: usize, depth: usize },
 }
@@ -105,21 +107,39 @@ fn build_rows(app: &App) -> Vec<Row> {
     rows
 }
 
+/// A folder opening or closing: its rows grow or shrink (and fade) along the animation curve.
+pub struct ListAnim {
+    pub path: String,
+    pub opening: bool,
+    pub start: f64,
+    /// The rows that were inside the folder when it closed (they no longer exist in the tree).
+    pub ghost: Vec<Row>,
+}
+
+fn row_depth(r: &Row) -> usize {
+    match r {
+        Row::Folder { depth, .. } | Row::File { depth, .. } => *depth,
+    }
+}
+
 pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
-    let rows = build_rows(app);
+    let mut rows = build_rows(app);
+    let ctx = ui.ctx().clone();
+    let now = ctx.input(|i| i.time);
     let w = ui.available_width() - 14.0;
     let row_h = 30.0;
-    // columns: name | category | tags | created
+    // columns: name | category | tags | links | created
     let c_created = 100.0;
+    let c_links = 74.0;
     let c_cat = (w * 0.17).clamp(110.0, 200.0);
     let c_tags = (w * 0.27).clamp(120.0, 340.0);
-    let c_name = (w - c_created - c_cat - c_tags).max(160.0);
+    let c_name = (w - c_created - c_links - c_cat - c_tags).max(160.0);
 
     // header
     let (hr, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
     let hp = ui.painter();
     let mut x = hr.left() + 12.0;
-    for (label, cw) in [("NAME", c_name), ("CATEGORY", c_cat), ("TAGS", c_tags), ("CREATED", c_created)] {
+    for (label, cw) in [("NAME", c_name), ("CATEGORY", c_cat), ("TAGS", c_tags), ("LINKS", c_links), ("CREATED", c_created)] {
         hp.text(pos2(x, hr.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.0), th.muted);
         x += cw;
     }
@@ -130,34 +150,86 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         ui.vertical_centered(|ui| ui.label(RichText::new("No files match.").color(th.muted)));
         return;
     }
+
+    // ---- folder open/close animation: which rows are growing or shrinking, and by how much
+    let mut scale: Vec<f32> = vec![1.0; rows.len()];
+    if let Some(an) = &app.list_anim {
+        let dur = (app.cfg.interp.duration_ms as f64 / 1000.0 * 0.7).max(0.15);
+        let t = ((now - an.start) / dur) as f32;
+        if t >= 1.0 {
+            app.list_anim = None;
+        } else if let Some(fi) = rows.iter().position(|r| matches!(r, Row::Folder { path, .. } if *path == an.path)) {
+            let k = ease(app.cfg.interp.curve, t).clamp(0.0, 1.0);
+            let k = if an.opening { k } else { 1.0 - k };
+            let fd = row_depth(&rows[fi]);
+            let mut end = fi + 1;
+            if an.opening {
+                while end < rows.len() && row_depth(&rows[end]) > fd {
+                    end += 1;
+                }
+            } else {
+                for (n, g) in an.ghost.iter().enumerate() {
+                    rows.insert(fi + 1 + n, g.clone());
+                    scale.insert(fi + 1 + n, 1.0);
+                }
+                end = fi + 1 + an.ghost.len();
+            }
+            for sc in scale.iter_mut().take(end).skip(fi + 1) {
+                *sc = k;
+            }
+            ctx.request_repaint();
+        } else {
+            app.list_anim = None;
+        }
+    }
+    let mut offsets: Vec<f32> = Vec::with_capacity(rows.len() + 1);
+    let mut acc = 0.0;
+    for sc in &scale {
+        offsets.push(acc);
+        acc += row_h * sc;
+    }
+    offsets.push(acc);
+    let total = acc;
+
     let d = app.derived.clone();
     let files = app.files.clone();
+    let graph = app.graph.clone();
     let mut toggle: Option<String> = None;
     let mut select: Option<(String, bool)> = None;
     let mut open_it = false;
-    egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, rows.len(), |ui, range| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for r in range {
-            let (rect, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
-            let p = ui.painter_at(rect);
+    egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
+        let (full, _) = ui.allocate_exact_size(vec2(w, total.max(1.0)), Sense::hover());
+        let origin = full.min;
+        let first = offsets.partition_point(|&o| o + 0.001 < viewport.top()).saturating_sub(1).min(rows.len().saturating_sub(1));
+        let mut r = first;
+        while r < rows.len() && offsets[r] <= viewport.bottom() {
+            let sc = scale[r];
+            let h = row_h * sc;
+            if h < 0.5 {
+                r += 1;
+                continue;
+            }
+            let vis = Rect::from_min_size(pos2(origin.x, origin.y + offsets[r]), vec2(w, h));
+            // content is laid out at full height and wiped by the shrinking row
+            let rect = Rect::from_min_size(pos2(vis.left(), vis.top() - (1.0 - sc) * row_h * 0.5), vec2(w, row_h));
+            let key = match &rows[r] {
+                Row::Folder { path, .. } => format!("F{path}"),
+                Row::File { idx, .. } => format!("f{}", files[*idx].key),
+            };
+            let id = egui::Id::new(("list-row", key.as_str()));
+            let resp = ui.interact(vis, id, if sc > 0.95 { Sense::click() } else { Sense::hover() });
+            let mut p = ui.painter_at(vis.intersect(ui.clip_rect()));
+            p.set_opacity(sc.clamp(0.0, 1.0));
+            let hv = tween(&ctx, id.with("hover"), resp.hovered() as i32 as f32);
             match &rows[r] {
                 Row::Folder { path, name, depth, count, open } => {
                     let sel = app.sel_folder.as_deref() == Some(path.as_str());
-                    if sel {
-                        p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 6.0, egui::Color32::from_rgba_unmultiplied(255, 180, 84, 28));
-                    } else if resp.hovered() {
-                        p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 6.0, super::alpha(th.muted, 0.1));
-                    }
-                    let x0 = rect.left() + 12.0 + *depth as f32 * 20.0;
-                    let c = pos2(x0 + 6.0, rect.center().y);
-                    let tri = if *open {
-                        vec![c + vec2(-5.0, -3.0), c + vec2(5.0, -3.0), c + vec2(0.0, 4.0)]
-                    } else {
-                        vec![c + vec2(-3.0, -5.0), c + vec2(-3.0, 5.0), c + vec2(4.0, 0.0)]
-                    };
-                    p.add(egui::Shape::convex_polygon(tri, th.muted, Stroke::NONE));
-                    p.text(pos2(x0 + 20.0, rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(14.0), th.text);
-                    p.text(pos2(x0 + 26.0 + p.layout_no_wrap(name.clone(), FontId::proportional(14.0), th.text).size().x, rect.center().y), Align2::LEFT_CENTER, format!("{count}"), FontId::monospace(11.0), th.muted);
+                    let sv = tween(&ctx, id.with("sel"), sel as i32 as f32);
+                    let bg = rect.shrink2(vec2(0.0, 1.0));
+                    p.rect_filled(bg, 6.0, super::alpha(th.muted, 0.1 * hv));
+                    p.rect_filled(bg, 6.0, super::alpha(th.accent, 0.12 * sv));
+                    let open_k = tween(&ctx, id.with("arrow"), *open as i32 as f32);
+                    paint_folder(&p, rect, th, name, *depth, *count, open_k);
                     if resp.clicked() {
                         toggle = Some(path.clone());
                     }
@@ -167,13 +239,12 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                 Row::File { idx, depth } => {
                     let f = &files[*idx];
                     let selected = app.selected.as_deref() == Some(f.rel.as_str());
-                    if selected {
-                        p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 6.0, egui::Color32::from_rgba_unmultiplied(255, 180, 84, 40));
-                    } else if resp.hovered() {
-                        p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 6.0, super::alpha(th.muted, 0.1));
-                    }
+                    let sv = tween(&ctx, id.with("sel"), selected as i32 as f32);
+                    let bg = rect.shrink2(vec2(0.0, 1.0));
+                    p.rect_filled(bg, 6.0, super::alpha(th.muted, 0.1 * hv));
+                    p.rect_filled(bg, 6.0, super::alpha(th.accent, 0.17 * sv));
                     let lit = d.lit[*idx];
-                    let fade = if app.filters.tag.is_some() && !lit { 0.3 } else { 1.0 };
+                    let fade = tween(&ctx, id.with("fade"), if app.filters.tag.is_some() && !lit { 0.3 } else { 1.0 });
                     let meta = app.store.meta(&f.key);
                     let x0 = rect.left() + 12.0 + *depth as f32 * 20.0 + 14.0;
                     let g = p.layout_no_wrap(f.stem.clone(), FontId::proportional(14.0), th.text.gamma_multiply(fade));
@@ -213,23 +284,78 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                         p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, th.text);
                     }
                     x += c_tags;
+                    {
+                        let (o, n_in, br) = (graph.out[*idx].len(), graph.inn[*idx].len(), graph.broken[*idx].len());
+                        let txt = if o + n_in + br == 0 { "–".to_string() } else { format!("→{o}  ←{n_in}") };
+                        let col = if br > 0 { th.danger } else { th.muted };
+                        p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, txt, FontId::monospace(12.0), col.gamma_multiply(fade));
+                    }
+                    x += c_links;
                     p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, date_str(f.created), FontId::monospace(12.0), th.muted.gamma_multiply(fade));
                     if resp.clicked() || resp.double_clicked() {
                         select = Some((f.rel.clone(), resp.double_clicked()));
                     }
                     let rel = f.rel.clone();
                     resp.context_menu(|ui| {
-                        super::file_menu(app, ui, &rel);
+                        super::item_menu(app, ui, th, &rel);
                     });
-                    resp.on_hover_text(format!("{}  ·  {}", f.rel, human_size(f.size)));
+                    let names = |v: &[usize]| if v.is_empty() { "none".to_string() } else { v.iter().take(8).map(|&j| files[j].stem.clone()).collect::<Vec<_>>().join(", ") };
+                    resp.on_hover_text(format!("{}  ·  {}\nLinks to: {}\nLinked from: {}", f.rel, human_size(f.size), names(&graph.out[*idx]), names(&graph.inn[*idx])));
                 }
             }
+            r += 1;
         }
-        let _ = Rect::NOTHING;
+
+        // folders whose contents are scrolling past stay pinned at the top, stacked like an outline
+        let mut stack: Vec<usize> = Vec::new();
+        for (k, row) in rows.iter().enumerate().take(first) {
+            if let Row::Folder { depth, .. } = row {
+                while stack.last().is_some_and(|&j| row_depth(&rows[j]) >= *depth) {
+                    stack.pop();
+                }
+                stack.push(k);
+            }
+        }
+        let fd = rows.get(first).map(row_depth).unwrap_or(0);
+        stack.retain(|&j| row_depth(&rows[j]) < fd);
+        let skip = stack.len().saturating_sub(4);
+        let top = origin.y + viewport.top();
+        for (n, &j) in stack.iter().skip(skip).enumerate() {
+            if let Row::Folder { path, name, depth, count, open } = &rows[j] {
+                let rect = Rect::from_min_size(pos2(origin.x, top + n as f32 * row_h), vec2(w, row_h));
+                let resp = ui.interact(rect, egui::Id::new(("sticky", path.as_str())), Sense::click());
+                let p = ui.painter_at(rect.intersect(ui.clip_rect()));
+                p.rect_filled(rect, 0.0, th.bg);
+                p.rect_filled(rect, 0.0, super::alpha(th.panel, 0.9));
+                let hv = tween(&ctx, egui::Id::new(("sticky-h", path.as_str())), resp.hovered() as i32 as f32);
+                p.rect_filled(rect.shrink2(vec2(0.0, 1.0)), 6.0, super::alpha(th.muted, 0.1 * hv));
+                paint_folder(&p, rect, th, name, *depth, *count, *open as i32 as f32);
+                p.line_segment([pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())], Stroke::new(1.0, th.line));
+                if resp.clicked() {
+                    toggle = Some(path.clone());
+                }
+                let path = path.clone();
+                resp.context_menu(|ui| super::folder_menu(app, ui, &path));
+            }
+        }
     });
     if let Some(path) = toggle {
-        if !app.list_collapsed.remove(&path) {
+        let was_open = !app.list_collapsed.contains(&path);
+        if was_open {
+            // remember the rows that are about to disappear so they can shrink away
+            let ghost = rows
+                .iter()
+                .position(|r| matches!(r, Row::Folder { path: p, .. } if *p == path))
+                .map(|fi| {
+                    let fd = row_depth(&rows[fi]);
+                    rows.iter().skip(fi + 1).take_while(|r| row_depth(r) > fd).cloned().collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             app.list_collapsed.insert(path.clone());
+            app.list_anim = Some(ListAnim { path: path.clone(), opening: false, start: now, ghost });
+        } else {
+            app.list_collapsed.remove(&path);
+            app.list_anim = Some(ListAnim { path: path.clone(), opening: true, start: now, ghost: Vec::new() });
         }
         app.sel_folder = Some(path);
     }
@@ -241,4 +367,18 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         let ctx = ui.ctx().clone();
         app.open_selected(&ctx);
     }
+}
+
+fn paint_folder(p: &egui::Painter, rect: Rect, th: &Theme, name: &str, depth: usize, count: usize, open_k: f32) {
+    let x0 = rect.left() + 12.0 + depth as f32 * 20.0;
+    let c = pos2(x0 + 6.0, rect.center().y);
+    // a triangle that turns from pointing right (closed) to pointing down (open)
+    let ang = open_k * std::f32::consts::FRAC_PI_2;
+    let (sn, cs) = ang.sin_cos();
+    let rot = |v: egui::Vec2| vec2(v.x * cs - v.y * sn, v.x * sn + v.y * cs);
+    let tri = vec![c + rot(vec2(-3.0, -5.0)), c + rot(vec2(-3.0, 5.0)), c + rot(vec2(4.5, 0.0))];
+    p.add(egui::Shape::convex_polygon(tri, th.muted, Stroke::NONE));
+    p.text(pos2(x0 + 20.0, rect.center().y), Align2::LEFT_CENTER, name, FontId::proportional(14.0), th.text);
+    let w = p.layout_no_wrap(name.to_string(), FontId::proportional(14.0), th.text).size().x;
+    p.text(pos2(x0 + 26.0 + w, rect.center().y), Align2::LEFT_CENTER, format!("{count}"), FontId::monospace(11.0), th.muted);
 }

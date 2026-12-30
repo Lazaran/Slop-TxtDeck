@@ -10,7 +10,9 @@ Push to GitHub and run the **build** workflow (`.github/workflows/build.yml`), o
 
 ## Views (each one is a dockable tab)
 - **Cards**, **Cloud** (3D) and **List**, plus **Folders**, **Search & filters** and **Details**.
-- Drag any tab's title next to, above or below another panel, or out of the window to float it.
+- Drag any tab's title next to, above or below another panel to re-dock it. Drag it out past the edge of the window, or
+  right-click the tab and choose *Move to a new window*, to give it a real window of its own (any monitor).
+  Right-click a tab to move it to another window or back to the main one; closing a window sends its tabs home.
   The **Window** menu lists every tab so closed ones come back; *Reset layout* restores the default.
 
 ## Cloud
@@ -20,7 +22,8 @@ Push to GitHub and run the **build** workflow (`.github/workflows/build.yml`), o
   *Folders / Categories* switches live; every point glides to its new place and links stay drawn.
 - Placement inside a cloud (Preferences > Cloud file placement): linked files cluster, newest in the
   middle, or an even spiral.
-- Point color = category (or a color you picked); each tag adds a moving sheen in the tag's color.
+- Point color = category (or a color you picked); each tag adds a drifting rainbow band across the point at its own angle,
+  drawn by a small GPU shader (with a painted fallback if the driver can't run it).
 - **Right-click** a point, link, cloud or empty space: open, delete (Recycle Bin), new file/folder/category,
   change point / link / category / tag / cloud colors.
 - **Move things:** hold the left button on a point or cloud, then also press the right button and drag.
@@ -41,3 +44,12 @@ presets plus a Bezier curve editor where you can save your own curves.
 ## Look
 Accent color is Malachite `#0BDA51`. The app icon is `assets/icon.ico` (embedded in the .exe by `build.rs` on Windows)
 and `assets/icon64.rgba` (the window/taskbar icon while running).
+
+## Right-click menu
+One menu for a file in Cloud, Cards and List: open, category, tags (tick any existing tag or add one), links
+(add, remove, see counts), colors, delete. The List view also has a Links column and keeps parent folders pinned
+at the top while you scroll.
+
+## Motion
+Everything that changes glides along your Animation curve: the cloud regrouping, dimming and lighting, colors,
+card and row highlights, folder open/close in the List, tabs fading in, the theme switch and the view reset.

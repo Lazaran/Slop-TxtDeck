@@ -2,6 +2,7 @@
 
 mod anim;
 mod cloud;
+mod gl_points;
 mod model;
 mod ui;
 
@@ -76,6 +77,8 @@ pub struct Config {
     pub show_status: bool,
     /// Where every panel and view sits (None = the default arrangement).
     pub dock: Option<egui_dock::DockState<ui::Tab>>,
+    /// Other windows and what is docked in each.
+    pub windows: Vec<ui::WinCfg>,
     pub interp: anim::InterpCfg,
     pub after_open: AfterOpen,
     pub editor: Editor,
@@ -99,6 +102,7 @@ impl Default for Config {
             show_activity: true,
             show_status: true,
             dock: None,
+            windows: Vec::new(),
             interp: anim::InterpCfg::default(),
             after_open: AfterOpen::Stay,
             editor: Editor::System,
@@ -593,12 +597,21 @@ pub struct App {
     pub dock: Option<egui_dock::DockState<ui::Tab>>,
     pub dock_json: String,
     pub dock_reset: bool,
+    pub windows: Vec<ui::Win>,
+    pub dock_cmds: Vec<ui::DockCmd>,
+    pub win_list: Vec<(u64, String)>,
+    pub next_win: u64,
+    pub tab_drag_last: Option<egui::Pos2>,
     pub anim: anim::Anim,
     /// new key -> old key for files that were just moved (so they glide from where they were)
     pub key_alias: HashMap<String, String>,
     /// where a dragged file was let go: (old key, spot in the scene, time)
     pub drop_from: Option<(String, cloud::V3, f64)>,
     pub zoom_goal: f32,
+    pub theme_anim: Option<(bool, f64)>,
+    pub cam_anim: Option<(cloud::Camera, cloud::Camera, f64)>,
+    pub list_anim: Option<ui::ListAnim>,
+    pub gl_points: Arc<gl_points::Shared>,
     pub interp_preview: Option<f64>,
     pub interp_name: String,
     #[cfg(debug_assertions)]
@@ -662,10 +675,19 @@ impl App {
             dock: cfg_dock,
             dock_json: String::new(),
             dock_reset: false,
+            windows: Vec::new(),
+            dock_cmds: Vec::new(),
+            win_list: Vec::new(),
+            next_win: 0,
+            tab_drag_last: None,
             anim: anim::Anim::default(),
             key_alias: HashMap::new(),
             drop_from: None,
             zoom_goal: 1.25,
+            theme_anim: None,
+            cam_anim: None,
+            list_anim: None,
+            gl_points: Arc::new(gl_points::Shared::default()),
             interp_preview: None,
             interp_name: String::new(),
             #[cfg(debug_assertions)]
@@ -699,6 +721,10 @@ impl App {
             let keep = arg_root.is_none();
             app.set_root(p, keep);
         }
+        // windows that were open last time come back where they were
+        let main = app.dock.clone().unwrap_or_else(ui::default_dock);
+        app.windows = ui::windows_from_cfg(&app.cfg.windows.clone(), &main);
+        app.next_win = app.windows.iter().map(|w| w.id).max().unwrap_or(0);
         app
     }
 
@@ -1154,6 +1180,12 @@ fn pick_folder() -> Option<PathBuf> {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(debug_assertions)]
+        if std::env::var("TXTDECK_SHOT_WINDOW").is_ok() && !self.shot_dialog_done && self.dock.is_some() {
+            self.shot_dialog_done = true;
+            self.dock_cmds.push(ui::DockCmd::NewWindow(ui::Tab::Details, Some(egui::pos2(700.0, 200.0))));
+            self.dock_cmds.push(ui::DockCmd::NewWindow(ui::Tab::Folders, Some(egui::pos2(100.0, 100.0))));
+        }
         #[cfg(debug_assertions)]
         if std::env::var("TXTDECK_SHOT_DIALOG").as_deref() == Ok("interp") && self.dialog.is_none() && !self.shot_dialog_done {
             self.shot_dialog_done = true;

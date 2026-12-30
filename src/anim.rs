@@ -2,6 +2,7 @@
 //! every point and cloud from where it was to where the new layout wants it.
 
 use crate::cloud::{Layout, V3};
+use eframe::egui::{self, Color32};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -56,6 +57,105 @@ pub fn ease(c: Curve, t: f32) -> f32 {
         }
     }
     bez(c[1], c[3], (lo + hi) / 2.0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tweens for the whole interface: anything that changes (a fade, a highlight, a color) glides to its
+// new value along the user's easing curve instead of jumping.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+pub struct Timing {
+    pub curve: Curve,
+    pub ms: u32,
+}
+
+fn timing_id() -> egui::Id {
+    egui::Id::new("txtdeck-timing")
+}
+
+/// Called once a frame: publishes the current curve and duration so any widget can tween.
+pub fn publish(ctx: &egui::Context, cfg: &InterpCfg) {
+    ctx.data_mut(|d| d.insert_temp(timing_id(), Timing { curve: cfg.curve, ms: cfg.duration_ms }));
+    // egui's own animations (menus, windows, collapsing headers) follow the same pace
+    let t = (cfg.duration_ms as f32 / 1000.0 * 0.35).clamp(0.08, 0.5);
+    if (ctx.global_style().animation_time - t).abs() > 1e-4 {
+        ctx.all_styles_mut(|s| s.animation_time = t);
+    }
+}
+
+fn timing(ctx: &egui::Context) -> Timing {
+    ctx.data(|d| d.get_temp::<Timing>(timing_id())).unwrap_or(Timing { curve: PRESETS[0].1, ms: 800 })
+}
+
+/// Small changes (hover, selection, dimming) use a shorter version of the chosen duration.
+fn micro(t: Timing) -> f64 {
+    (t.ms as f64 * 0.4).clamp(120.0, 450.0) / 1000.0
+}
+
+#[derive(Clone, Copy)]
+struct Tw<const N: usize> {
+    from: [f32; N],
+    to: [f32; N],
+    start: f64,
+}
+
+pub fn tween_n<const N: usize>(ctx: &egui::Context, id: egui::Id, target: [f32; N]) -> [f32; N] {
+    let tm = timing(ctx);
+    let now = ctx.input(|i| i.time);
+    let dur = micro(tm);
+    let mut st: Tw<N> = ctx.data_mut(|d| d.get_temp(id)).unwrap_or(Tw { from: target, to: target, start: now - 10.0 });
+    let value = |st: &Tw<N>| -> ([f32; N], bool) {
+        let t = ((now - st.start) / dur) as f32;
+        if t >= 1.0 {
+            return (st.to, false);
+        }
+        let k = ease(tm.curve, t);
+        let mut v = st.from;
+        for i in 0..N {
+            v[i] = st.from[i] + (st.to[i] - st.from[i]) * k;
+        }
+        (v, true)
+    };
+    if st.to != target {
+        let (cur, _) = value(&st);
+        st = Tw { from: cur, to: target, start: now };
+    }
+    let (v, running) = value(&st);
+    if running {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(id, st));
+    v
+}
+
+pub fn tween(ctx: &egui::Context, id: egui::Id, target: f32) -> f32 {
+    tween_n(ctx, id, [target])[0]
+}
+
+pub fn tween_color(ctx: &egui::Context, id: egui::Id, c: Color32) -> Color32 {
+    let v = tween_n(ctx, id, [c.r() as f32, c.g() as f32, c.b() as f32, c.a() as f32]);
+    Color32::from_rgba_unmultiplied(v[0].round() as u8, v[1].round() as u8, v[2].round() as u8, v[3].round() as u8)
+}
+
+/// 0 -> 1 when `id` is drawn after not having been drawn on the previous frame (a panel opening, a tab coming forward).
+pub fn fade_in(ctx: &egui::Context, id: egui::Id) -> f32 {
+    let tm = timing(ctx);
+    let now = ctx.input(|i| i.time);
+    let frame = ctx.cumulative_frame_nr();
+    let (last, start): (u64, f64) = ctx.data_mut(|d| d.get_temp(id)).unwrap_or((0, now));
+    let start = if frame.saturating_sub(last) > 2 { now } else { start };
+    ctx.data_mut(|d| d.insert_temp(id, (frame, start)));
+    let t = ((now - start) / (micro(tm) * 1.2)) as f32;
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    ease(tm.curve, t).clamp(0.0, 1.0)
+}
+
+pub fn lerp_color(a: Color32, b: Color32, k: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
 fn lerp(a: V3, b: V3, k: f32) -> V3 {

@@ -124,10 +124,23 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     if app.anim.running {
         ui.ctx().request_repaint();
     }
+    let ctx = ui.ctx().clone();
+    if let Some((from, to, start)) = app.cam_anim.clone() {
+        let t = ((now - start) / (app.cfg.interp.duration_ms as f64 / 1000.0 * 0.9).max(0.2)) as f32;
+        if t >= 1.0 {
+            app.cam = to;
+            app.cam_anim = None;
+        } else {
+            app.cam = from.lerp(&to, crate::anim::ease(app.cfg.interp.curve, t));
+            ctx.request_repaint();
+        }
+        app.zoom_goal = app.cam.zoom;
+    }
 
     if resp.hovered() {
         let s = ui.input(|i| i.smooth_scroll_delta.y);
         if s != 0.0 {
+            app.cam_anim = None;
             app.zoom_goal = (app.zoom_goal * (1.0 + s * 0.0015)).clamp(0.2, 8.0);
         }
     }
@@ -145,10 +158,12 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     let pr = Projector::new(&app.cam, ext, (rect.center().x, rect.center().y), (rect.width(), rect.height()));
     let pts: Vec<Projected> = lay.node_pos.iter().map(|&p| pr.project(p)).collect();
     let gpts: Vec<Projected> = lay.centers.iter().map(|&p| pr.project(p)).collect();
-    let zoom_k = 0.75 + 0.25 * app.cam.zoom.min(2.0);
+    // point size is in scene units like everything else, so it grows and shrinks with the zoom exactly
+    // as the gaps between points do; only the perspective (nearer = bigger) changes it when rotating
+    let zoom_k = app.cam.zoom;
     let node_r = |i: usize| -> f32 {
         let norm = (files[i].size as f32 + 1.0).ln() / (d.max_size as f32 + 1.0).ln();
-        (3.4 + 6.4 * norm) * pts[i].s * zoom_k
+        ((3.4 + 6.4 * norm) * pts[i].s * zoom_k).clamp(1.6, 64.0)
     };
     let store_has = |prefix: &str| app.store.colors.keys().any(|k| k.starts_with(prefix));
     let has_link_colors = store_has("link:");
@@ -334,6 +349,9 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                 }
             };
         }
+        if resp.dragged() {
+            app.cam_anim = None;
+        }
         if resp.dragged_by(egui::PointerButton::Primary) {
             let dl = resp.drag_delta();
             app.cam.rotate(dl.x, dl.y, app.rot_pivot);
@@ -418,6 +436,8 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
             }
             GroupBy::Folder => app.store.color(&format!("folder:{}", d.groups[g].path)).map(rgb).unwrap_or(th.muted),
         };
+        let gid = egui::Id::new(("cg", d.groups[g].path.as_str(), app.cfg.group_by == GroupBy::Folder));
+        let tint = crate::anim::tween_color(&ctx, gid.with("tint"), tint);
         let hov = hit == Hit::Group(g);
         let is_target = drop_target == Some(g);
         let moving = dragged_group.is_some_and(|m| inside(&d, g, m));
@@ -428,6 +448,7 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         if moving {
             body *= 0.4;
         }
+        let body = crate::anim::tween(&ctx, gid.with("body"), body);
         painter.circle_filled(c, r, alpha(tint, body * fade));
         painter.circle_filled(c - vec2(r * 0.28, r * 0.3), r * 0.55, alpha(Color32::WHITE, if th.dark { 0.025 } else { 0.18 } * fade));
         if is_target {
@@ -466,8 +487,10 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         } else {
             0.55
         };
-        let a = base * vis * cloud::depth_fade(l.z, ext);
+        let a = base * vis;
         let hot = (has_hover && hot_link[li]) || (tag_on && both_lit);
+        let a = if many { a } else { crate::anim::tween(&ctx, egui::Id::new(("cl", files[l.i].key.as_str(), files[l.j].key.as_str())), a) };
+        let a = a * cloud::depth_fade(l.z, ext);
         let color = alpha(l.custom.unwrap_or(if l.cross { th.accent } else { th.muted }), a);
         let w = if hot { 2.6 } else if l.cross { 1.7 } else { 1.3 };
         painter.add(Shape::line(l.pts.clone(), Stroke::new(w, color)));
@@ -488,18 +511,23 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     let time = ui.input(|i| i.time) as f32;
     let spin = cam_phase(&app.cam);
     let mut any_sheen = false;
+    let use_gpu = !app.gl_points.failed();
+    let mut balls: Vec<crate::gl_points::Ball> = Vec::new();
     let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| pts[a].z.total_cmp(&pts[b].z));
     for &i in &order {
         let c = pts[i].xy();
         let r = node_r(i);
         let is_dragged = dragged_rel.as_deref() == Some(files[i].rel.as_str());
-        let a = cloud::depth_fade(pts[i].z, ext)
-            * if has_hover && !hot_node[i] { 0.2 } else { 1.0 }
+        let state = (if has_hover && !hot_node[i] { 0.2 } else { 1.0 })
             * if d.visible[i] { 1.0 } else { 0.22 }
             * if d.lit[i] { 1.0 } else { 0.14 }
             * if is_dragged { 0.3 } else { 1.0 };
         let base = if has_file_colors { point_color(th, &d, &app.store, &files[i].key, d.cat_of[i]) } else { cat_color(th, &d, d.cat_of[i]) };
+        let nid = egui::Id::new(("cn", files[i].key.as_str()));
+        // the state (dimmed, hidden, dragged) glides; the depth fade follows the rotation directly
+        let a = crate::anim::tween(&ctx, nid.with("a"), state) * cloud::depth_fade(pts[i].z, ext);
+        let base = crate::anim::tween_color(&ctx, nid.with("c"), base);
         let selected = app.selected.as_deref() == Some(files[i].rel.as_str());
         if tag_on && d.lit[i] {
             painter.circle_filled(c, r + 8.0, alpha(th.accent, 0.28));
@@ -509,7 +537,32 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         }
         let tags: Vec<Color32> = app.store.meta(&files[i].key).map(|m| m.tags.iter().take(5).map(|t| tag_color(&app.store, t)).collect()).unwrap_or_default();
         any_sheen |= !tags.is_empty() && d.visible[i];
-        draw_point(&painter, c, r, base, &tags, a, time, spin + i as f32 * 0.37, th);
+        if use_gpu {
+            let f = |c: Color32| [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0];
+            balls.push(crate::gl_points::Ball {
+                x: c.x - rect.left(),
+                y: c.y - rect.top(),
+                radius: r,
+                rgb: f(base),
+                alpha: a,
+                phase: spin + i as f32 * 0.37,
+                tags: tags.iter().map(|&t| f(t)).collect(),
+            });
+        } else {
+            draw_point(&painter, c, r, base, &tags, a, time, spin + i as f32 * 0.37, th);
+        }
+    }
+    if use_gpu && !balls.is_empty() {
+        let verts = Arc::new(crate::gl_points::build_vertices(&balls));
+        let shared = app.gl_points.clone();
+        let size = [rect.width(), rect.height()];
+        let outline = { let o = if th.dark { rgb(0x0f1213) } else { rgb(0xfbfaf6) }; [o.r() as f32 / 255.0, o.g() as f32 / 255.0, o.b() as f32 / 255.0] };
+        painter.add(egui::PaintCallback {
+            rect,
+            callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, p| {
+                crate::gl_points::draw(&shared, p.gl(), &verts, size, time, outline);
+            })),
+        });
     }
     if any_sheen {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
@@ -568,10 +621,7 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     // buttons
     let br = Rect::from_min_size(pos2(rect.right() - 112.0, rect.top() + 12.0), vec2(100.0, 32.0));
     if ui.put(br, Button::new("Reset view")).clicked() {
-        {
-            app.cam = cloud::Camera::default();
-            app.zoom_goal = app.cam.zoom;
-        }
+        app.cam_anim = Some((app.cam.clone(), cloud::Camera::default(), ui.input(|i| i.time)));
     }
 
     // clicks
@@ -655,51 +705,8 @@ fn cloud_menu(app: &mut App, ui: &mut Ui, th: &Theme) {
     match target {
         CloudTarget::Node(rel) => {
             let Some(i) = app.index_of(&rel) else { return };
-            let f = app.files[i].clone();
-            ui.label(RichText::new(&f.name).strong());
-            ui.separator();
-            super::file_menu(app, ui, &rel);
-            ui.separator();
-            if ui.button("Change point color…").clicked() {
-                open_color(app, th, ColorTarget::Point(f.key.clone()));
-                ui.close();
-            }
-            if app.store.color(&format!("file:{}", f.key)).is_some() && ui.button("Reset point color").clicked() {
-                app.checkpoint("reset point color", &[]);
-                app.store.set_color(&format!("file:{}", f.key), None);
-                app.mark_store_changed();
-                ui.close();
-            }
-            let tags: Vec<String> = app.store.meta(&f.key).map(|m| m.tags.iter().cloned().collect()).unwrap_or_default();
-            if !tags.is_empty() {
-                ui.menu_button("Tag colors", |ui| {
-                    for t in tags {
-                        if ui.button(format!("#{t}…")).clicked() {
-                            open_color(app, th, ColorTarget::Tag(t));
-                            ui.close();
-                        }
-                    }
-                });
-            }
-            ui.menu_button("Category", |ui| {
-                let cur = app.store.meta(&f.key).and_then(|m| m.category.clone());
-                if ui.selectable_label(cur.is_none(), "None").clicked() {
-                    app.checkpoint("change category", &[]);
-                    app.store.set_category(&f.key, None);
-                    app.mark_store_changed();
-                    ui.close();
-                }
-                for c in &d.cats {
-                    let depth = c.matches('/').count();
-                    let name = c.rsplit('/').next().unwrap_or(c);
-                    if ui.selectable_label(cur.as_deref() == Some(c.as_str()), format!("{}{}", "      ".repeat(depth), name)).clicked() {
-                        app.checkpoint("change category", &[]);
-                        app.store.set_category(&f.key, Some(c.clone()));
-                        app.mark_store_changed();
-                        ui.close();
-                    }
-                }
-            });
+            let _ = i;
+            super::item_menu(app, ui, th, &rel);
         }
         CloudTarget::Link(a, b) => {
             let (Some(i), Some(j)) = (app.index_of(&a), app.index_of(&b)) else { return };
@@ -792,10 +799,7 @@ fn cloud_menu(app: &mut App, ui: &mut Ui, th: &Theme) {
                 ui.close();
             }
             if ui.button("Reset view").clicked() {
-                {
-            app.cam = cloud::Camera::default();
-            app.zoom_goal = app.cam.zoom;
-        }
+                app.cam_anim = Some((app.cam.clone(), cloud::Camera::default(), ui.input(|i| i.time)));
                 ui.close();
             }
         }

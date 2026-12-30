@@ -11,7 +11,10 @@ use std::sync::Arc;
 
 mod cloud_view;
 mod dock;
-pub use dock::Tab;
+pub use list::ListAnim;
+mod item_menu;
+pub use item_menu::item_menu;
+pub use dock::{default_dock, windows_from_cfg, Cmd as DockCmd, Tab, Win, WinCfg};
 mod dialogs;
 mod list;
 mod menu;
@@ -32,6 +35,24 @@ pub struct Theme {
     pub on_accent: Color32,
     pub danger: Color32,
     pub dark: bool,
+}
+
+impl Theme {
+    pub fn lerp(a: &Theme, b: &Theme, k: f32) -> Theme {
+        let l = |x, y| crate::anim::lerp_color(x, y, k);
+        Theme {
+            bg: l(a.bg, b.bg),
+            panel: l(a.panel, b.panel),
+            card: l(a.card, b.card),
+            line: l(a.line, b.line),
+            text: l(a.text, b.text),
+            muted: l(a.muted, b.muted),
+            accent: l(a.accent, b.accent),
+            on_accent: l(a.on_accent, b.on_accent),
+            danger: l(a.danger, b.danger),
+            dark: b.dark,
+        }
+    }
 }
 
 pub fn theme(dark: bool) -> Theme {
@@ -146,8 +167,13 @@ pub fn setup_fonts(ctx: &egui::Context) {
 }
 
 pub fn apply_theme(ctx: &egui::Context, dark: bool) {
-    let th = theme(dark);
     ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
+    apply_theme_with(ctx, &theme(dark));
+}
+
+/// Applies a (possibly half-way blended) set of colors; used every frame while the theme fades.
+pub fn apply_theme_with(ctx: &egui::Context, th: &Theme) {
+    let dark = th.dark;
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = th.bg;
     v.window_fill = th.panel;
@@ -282,7 +308,23 @@ fn shorten(path: &str, max: usize) -> String {
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
-    let th = theme(app.cfg.dark);
+    crate::anim::publish(&ctx, &app.cfg.interp);
+    let th = match app.theme_anim {
+        Some((from_dark, start)) => {
+            let t = ((ctx.input(|i| i.time) - start) / (app.cfg.interp.duration_ms as f64 / 1000.0 * 0.7).max(0.15)) as f32;
+            if t >= 1.0 {
+                app.theme_anim = None;
+                apply_theme(&ctx, app.cfg.dark);
+                theme(app.cfg.dark)
+            } else {
+                let th = Theme::lerp(&theme(from_dark), &theme(app.cfg.dark), crate::anim::ease(app.cfg.interp.curve, t).clamp(0.0, 1.0));
+                apply_theme_with(&ctx, &th);
+                ctx.request_repaint();
+                th
+            }
+        }
+        None => theme(app.cfg.dark),
+    };
     shortcuts(app, &ctx);
 
     if app.root.is_none() {
@@ -490,33 +532,6 @@ pub fn folder_menu(app: &mut App, ui: &mut Ui, path: &str) {
 }
 
 /// Right-click menu of a file (list, cloud).
-pub fn file_menu(app: &mut App, ui: &mut Ui, rel: &str) {
-    let Some(i) = app.index_of(rel) else { return };
-    if ui.button("Open").clicked() {
-        app.selected = Some(rel.to_string());
-        let ctx = ui.ctx().clone();
-        app.open_selected(&ctx);
-        ui.close();
-    }
-    if let Some(from) = app.sel_index().filter(|&f| f != i) {
-        let label = format!("Link “{}” to this file", app.files[from].stem);
-        if ui.button(label).clicked() {
-            app.add_link(from, i);
-            ui.close();
-        }
-    }
-    if ui.button("Copy path").clicked() {
-        let p = app.files[i].abs.to_string_lossy().to_string();
-        ui.ctx().copy_text(p);
-        ui.close();
-    }
-    ui.separator();
-    if ui.button("Delete…").clicked() {
-        app.dialog = Some(Dialog::ConfirmDelete { rel: rel.to_string() });
-        ui.close();
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
 // Central area
 // ---------------------------------------------------------------------------------------------
@@ -696,6 +711,8 @@ fn cards_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                     if resp.double_clicked() {
                         opened = true;
                     }
+                    let rel = files[i].rel.clone();
+                    resp.context_menu(|ui| item_menu(app, ui, th, &rel));
                 }
             });
         }
@@ -734,13 +751,18 @@ fn text_job(text: &str, font: FontId, color: Color32, width: f32, rows: usize) -
 }
 
 fn paint_card(ui: &mut Ui, th: &Theme, rect: Rect, resp: &egui::Response, c: CardData) {
-    let fade = if c.tag_active && !c.lit { 0.28 } else { 1.0 };
+    let ctx = ui.ctx().clone();
+    let cid = egui::Id::new(("card", c.f.key.as_str()));
+    let fade = crate::anim::tween(&ctx, cid.with("fade"), if c.tag_active && !c.lit { 0.28 } else { 1.0 });
     let col = |x: Color32| x.gamma_multiply(fade);
     let p = ui.painter_at(rect);
-    let hovered = resp.hovered();
-    let border = if c.selected || (c.tag_active && c.lit) { th.accent } else if hovered { th.muted } else { th.line };
+    let hv = crate::anim::tween(&ctx, cid.with("hover"), resp.hovered() as i32 as f32);
+    let sv = crate::anim::tween(&ctx, cid.with("sel"), (c.selected || (c.tag_active && c.lit)) as i32 as f32);
+    let border = crate::anim::lerp_color(crate::anim::lerp_color(th.line, th.muted, hv), th.accent, sv);
+    let cat_c = crate::anim::tween_color(&ctx, cid.with("cat"), c.cat_color);
+    let c = CardData { cat_color: cat_c, ..c };
     p.rect_filled(rect, 12.0, col(th.card));
-    p.rect_stroke(rect, 12.0, Stroke::new(if c.selected { 1.8 } else { 1.2 }, col(border)), StrokeKind::Inside);
+    p.rect_stroke(rect, 12.0, Stroke::new(1.2 + 0.6 * sv, col(border)), StrokeKind::Inside);
     let x0 = rect.left() + 14.0;
     let w = rect.width() - 28.0;
     let mut y = rect.top() + 14.0;
@@ -836,14 +858,6 @@ fn detail(app: &mut App, ui: &mut Ui, th: &Theme) {
             app.open_selected(&ctx);
         }
         ui.label(RichText::new("Enter also opens the selected file").size(12.0).color(th.muted));
-
-        // content
-        Frame::new().fill(th.bg).stroke(Stroke::new(1.0, th.line)).corner_radius(10).inner_margin(12).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            let text: String = f.head.lines().take(14).collect::<Vec<_>>().join("\n");
-            let text = if f.loaded { text } else { "Reading…".to_string() };
-            ui.label(RichText::new(text).monospace().size(12.0).color(th.text));
-        });
 
         // category (and sub-category)
         caption(ui, th, "CATEGORY");

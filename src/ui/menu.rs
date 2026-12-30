@@ -136,7 +136,8 @@ fn prefs_menu(app: &mut App, ui: &mut Ui) {
         changed |= ui.radio_value(&mut app.cfg.dark, true, "Dark").clicked();
         changed |= ui.radio_value(&mut app.cfg.dark, false, "Light").clicked();
         if before != app.cfg.dark {
-            super::apply_theme(ui.ctx(), app.cfg.dark);
+            ui.ctx().set_theme(if app.cfg.dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
+            app.theme_anim = Some((before, ui.ctx().input(|i| i.time)));
         }
     });
     ui.menu_button("Rescan folders", |ui| {
@@ -195,15 +196,13 @@ fn prefs_menu(app: &mut App, ui: &mut Ui) {
 fn window_menu(app: &mut App, ui: &mut Ui) {
     let mut changed = false;
     ui.label(egui::RichText::new("Panels and views").small().weak());
-    let mut dock = app.dock.take().unwrap_or_else(super::dock::default_dock);
     for t in super::dock::ALL_TABS {
-        let mut on = super::dock::is_open(&dock, t);
+        let mut on = super::dock::tab_open(app, t);
         if ui.checkbox(&mut on, t.title()).changed() {
-            super::dock::toggle(&mut dock, t);
+            super::dock::toggle_tab(app, t);
             ui.close();
         }
     }
-    app.dock = Some(dock);
     ui.separator();
     changed |= ui.checkbox(&mut app.cfg.show_activity, "Activity strip (Cards)").changed();
     changed |= ui.checkbox(&mut app.cfg.show_status, "Status bar").changed();

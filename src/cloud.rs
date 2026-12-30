@@ -354,6 +354,41 @@ pub struct Camera {
     pub zoom: f32,
 }
 
+impl Camera {
+    /// A camera part of the way from `self` to `to` (k = 0..1): the orientation turns along the shortest
+    /// rotation, the target and zoom slide.
+    pub fn lerp(&self, to: &Camera, k: f32) -> Camera {
+        let rel = mm(&to.rot, &tr(&self.rot));
+        let cos = ((rel[0][0] + rel[1][1] + rel[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0);
+        let ang = cos.acos();
+        let sin = ang.sin();
+        let axis = if sin > 1e-4 {
+            [(rel[2][1] - rel[1][2]) / (2.0 * sin), (rel[0][2] - rel[2][0]) / (2.0 * sin), (rel[1][0] - rel[0][1]) / (2.0 * sin)]
+        } else if ang > 1.0 {
+            // half a turn: the axis is the biggest column of (R + I) / 2
+            let col = (0..3).max_by(|&a, &b| (rel[a][a] + 1.0).total_cmp(&(rel[b][b] + 1.0))).unwrap_or(0);
+            let v = [(rel[0][col] + (col == 0) as i32 as f32) / 2.0, (rel[1][col] + (col == 1) as i32 as f32) / 2.0, (rel[2][col] + (col == 2) as i32 as f32) / 2.0];
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+            [v[0] / l, v[1] / l, v[2] / l]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        let a = ang * k;
+        let (s, c) = (a.sin(), a.cos());
+        let (x, y, z) = (axis[0], axis[1], axis[2]);
+        let r: M3 = [
+            [c + x * x * (1.0 - c), x * y * (1.0 - c) - z * s, x * z * (1.0 - c) + y * s],
+            [y * x * (1.0 - c) + z * s, c + y * y * (1.0 - c), y * z * (1.0 - c) - x * s],
+            [z * x * (1.0 - c) - y * s, z * y * (1.0 - c) + x * s, c + z * z * (1.0 - c)],
+        ];
+        Camera { rot: mm(&r, &self.rot), target: lerp3(self.target, to.target, k), zoom: self.zoom + (to.zoom - self.zoom) * k }
+    }
+}
+
+fn lerp3(a: V3, b: V3, k: f32) -> V3 {
+    [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
+}
+
 impl Default for Camera {
     fn default() -> Self {
         Camera { rot: mm(&rot_x(0.3), &rot_y(-0.55)), target: [0.0; 3], zoom: 1.25 }
@@ -542,6 +577,32 @@ mod tests {
         assert!(l.node_pos.is_empty());
         let l = run(&[None, None, None], &[0, 0], &[], PosMode::Linked);
         assert_eq!(l.centers.len(), 3);
+    }
+
+    #[test]
+    fn camera_lerp_reaches_both_ends_and_stays_a_rotation() {
+        let a = Camera::default();
+        let mut b = Camera::default();
+        b.rot = mm(&rot_y(2.9), &rot_x(-1.2));
+        b.zoom = 3.0;
+        for k in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let c = a.lerp(&b, k);
+            // orthonormal: R * R^T = I
+            let i = mm(&c.rot, &tr(&c.rot));
+            for r in 0..3 {
+                for q in 0..3 {
+                    assert!((i[r][q] - (r == q) as i32 as f32).abs() < 1e-3, "k={k}");
+                }
+            }
+        }
+        let e = a.lerp(&b, 1.0);
+        for r in 0..3 {
+            for q in 0..3 {
+                assert!((e.rot[r][q] - b.rot[r][q]).abs() < 1e-3);
+                assert!((a.lerp(&b, 0.0).rot[r][q] - a.rot[r][q]).abs() < 1e-3);
+            }
+        }
+        assert!((e.zoom - 3.0).abs() < 1e-4);
     }
 
     #[test]

@@ -1,0 +1,198 @@
+//! The one right-click menu for a file, used by the Cloud, Cards and List views alike.
+
+use super::{open_color, Theme};
+use crate::{model, App, ColorTarget, Dialog};
+use eframe::egui::{self, Key, RichText, Ui};
+
+/// A small text box that remembers what was typed between frames while the menu is open.
+fn menu_text(ui: &mut Ui, salt: &str, hint: &str) -> (String, bool) {
+    let id = ui.id().with(("menu_text", salt));
+    let mut txt: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    let r = ui.add(egui::TextEdit::singleline(&mut txt).desired_width(210.0).hint_text(hint));
+    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    let out = txt.clone();
+    ui.data_mut(|d| {
+        if enter {
+            d.remove::<String>(id);
+        } else {
+            d.insert_temp(id, txt);
+        }
+    });
+    (out, enter)
+}
+
+pub fn item_menu(app: &mut App, ui: &mut Ui, th: &Theme, rel: &str) {
+    let Some(i) = app.index_of(rel) else { return };
+    let f = app.files[i].clone();
+    let d = app.derived.clone();
+    let graph = app.graph.clone();
+    ui.set_min_width(190.0);
+    ui.label(RichText::new(&f.name).strong());
+    ui.separator();
+    if ui.button("Open").clicked() {
+        app.selected = Some(rel.to_string());
+        let ctx = ui.ctx().clone();
+        app.open_selected(&ctx);
+        ui.close();
+    }
+    if ui.button("Copy path").clicked() {
+        ui.ctx().copy_text(f.abs.to_string_lossy().to_string());
+        ui.close();
+    }
+    ui.separator();
+
+    // ---- category
+    ui.menu_button("Category", |ui| {
+        let cur = app.store.meta(&f.key).and_then(|m| m.category.clone());
+        let mut pick: Option<Option<String>> = None;
+        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+            if ui.selectable_label(cur.is_none(), "None").clicked() {
+                pick = Some(None);
+            }
+            for c in &d.cats {
+                let depth = c.matches('/').count();
+                let name = c.rsplit('/').next().unwrap_or(c);
+                if ui.selectable_label(cur.as_deref() == Some(c.as_str()), format!("{}{}", "      ".repeat(depth), name)).clicked() {
+                    pick = Some(Some(c.clone()));
+                }
+            }
+        });
+        ui.separator();
+        let (txt, enter) = menu_text(ui, "newcat", "New category… (use / for a sub-category)");
+        if enter && !txt.trim().is_empty() {
+            let c = txt.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/");
+            pick = Some(Some(c));
+        }
+        if let Some(c) = pick {
+            app.checkpoint("change category", &[]);
+            app.store.set_category(&f.key, c);
+            app.mark_store_changed();
+            ui.close();
+        }
+    });
+
+    // ---- tags: tick or untick any existing tag, or add a new one
+    ui.menu_button("Tags", |ui| {
+        let mine: Vec<String> = app.store.meta(&f.key).map(|m| m.tags.iter().cloned().collect()).unwrap_or_default();
+        let mut toggle: Option<(String, bool)> = None;
+        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+            for (t, _) in d.tags.iter() {
+                let mut on = mine.contains(t);
+                if ui.checkbox(&mut on, format!("#{t}")).changed() {
+                    toggle = Some((t.clone(), on));
+                }
+            }
+            if d.tags.is_empty() {
+                ui.label(RichText::new("No tags yet").weak());
+            }
+        });
+        ui.separator();
+        let (txt, enter) = menu_text(ui, "newtag", "New tag… (Enter)");
+        if enter && !txt.trim().is_empty() {
+            toggle = Some((txt.trim().to_string(), true));
+        }
+        if let Some((t, on)) = toggle {
+            app.checkpoint(if on { "add tag" } else { "remove tag" }, &[]);
+            if on {
+                if app.store.add_tag(&f.key, &t) {
+                    app.mark_store_changed();
+                } else {
+                    app.undo.pop();
+                }
+            } else {
+                app.store.remove_tag(&f.key, &t);
+                app.mark_store_changed();
+            }
+        }
+    });
+
+    // ---- links
+    ui.menu_button("Links", |ui| {
+        let block = app.block_links(i);
+        let (q, _) = menu_text(ui, "linkq", "Link this file to…  (type a name)");
+        let q = q.trim().to_lowercase();
+        if !q.is_empty() {
+            let hits: Vec<usize> = (0..app.files.len())
+                .filter(|&j| j != i && !graph.out[i].contains(&j) && app.files[j].name.to_lowercase().contains(&q))
+                .take(8)
+                .collect();
+            if hits.is_empty() {
+                ui.label(RichText::new("No file matches").weak());
+            }
+            for j in hits {
+                if ui.button(format!("[[{}]]", app.files[j].stem)).clicked() {
+                    app.add_link(i, j);
+                    ui.close();
+                }
+            }
+            ui.separator();
+        }
+        if let Some(from) = app.sel_index().filter(|&s| s != i) {
+            if ui.button(format!("Link “{}” to this file", app.files[from].stem)).clicked() {
+                app.add_link(from, i);
+                ui.close();
+            }
+            ui.separator();
+        }
+        if graph.out[i].is_empty() && graph.broken[i].is_empty() {
+            ui.label(RichText::new("No outgoing links").weak());
+        }
+        for &j in &graph.out[i] {
+            let target = model::link_text_for(&app.files[j], &app.files);
+            let written = block.iter().find(|b| model::norm_link(b) == model::norm_link(&target)).cloned();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("→ [[{}]]", app.files[j].stem)).monospace());
+                match written {
+                    Some(w) => {
+                        if ui.small_button("remove").on_hover_text("Remove this link from the top of the file").clicked() {
+                            app.remove_link(i, &w);
+                            ui.close();
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new("in text").small().weak());
+                    }
+                }
+            });
+        }
+        for b in &graph.broken[i] {
+            ui.label(RichText::new(format!("→ [[{b}]]  missing")).monospace().color(th.danger));
+        }
+        if !graph.inn[i].is_empty() {
+            ui.separator();
+            ui.label(RichText::new(format!("Linked from {} file(s)", graph.inn[i].len())).small().weak());
+        }
+    });
+
+    // ---- colors
+    ui.menu_button("Colors", |ui| {
+        if ui.button("Point color…").clicked() {
+            open_color(app, th, ColorTarget::Point(f.key.clone()));
+            ui.close();
+        }
+        if app.store.color(&format!("file:{}", f.key)).is_some() && ui.button("Reset point color").clicked() {
+            app.checkpoint("reset point color", &[]);
+            app.store.set_color(&format!("file:{}", f.key), None);
+            app.mark_store_changed();
+            ui.close();
+        }
+        let tags: Vec<String> = app.store.meta(&f.key).map(|m| m.tags.iter().cloned().collect()).unwrap_or_default();
+        for t in tags {
+            if ui.button(format!("Tag #{t} color…")).clicked() {
+                open_color(app, th, ColorTarget::Tag(t));
+                ui.close();
+            }
+        }
+        if let Some(c) = app.store.meta(&f.key).and_then(|m| m.category.clone()) {
+            if ui.button(format!("Category {c} color…")).clicked() {
+                open_color(app, th, ColorTarget::Category(c));
+                ui.close();
+            }
+        }
+    });
+    ui.separator();
+    if ui.button("Delete…").clicked() {
+        app.dialog = Some(Dialog::ConfirmDelete { rel: rel.to_string() });
+        ui.close();
+    }
+}

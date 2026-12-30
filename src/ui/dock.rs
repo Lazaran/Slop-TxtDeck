@@ -3,8 +3,8 @@
 
 use super::{cloud_view, detail, list, sidebar, Theme};
 use crate::{App, SortKey};
-use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Ui, WidgetText};
-use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Pos2, RichText, Stroke, Ui, ViewportBuilder, ViewportId, WidgetText};
+use egui_dock::{DockArea, DockState, NodeIndex, Style, Surface, TabViewer};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -34,7 +34,12 @@ impl Tab {
 
 /// Folders on the left, the three views in the middle, details on the right; search and filters above the views.
 pub fn default_dock() -> DockState<Tab> {
-    let mut dock = DockState::new(vec![Tab::Cloud, Tab::Cards, Tab::List]);
+    let mut views = vec![Tab::Cloud, Tab::Cards, Tab::List];
+    #[cfg(debug_assertions)]
+    if let Ok(v) = std::env::var("TXTDECK_FIRST_TAB") {
+        views.sort_by_key(|t| if t.title() == v { 0 } else { 1 });
+    }
+    let mut dock = DockState::new(views);
     let s = dock.main_surface_mut();
     let [main, _] = s.split_right(NodeIndex::root(), 0.76, vec![Tab::Details]);
     let [main, _] = s.split_above(main, 0.2, vec![Tab::Filters]);
@@ -43,27 +48,140 @@ pub fn default_dock() -> DockState<Tab> {
     dock
 }
 
-pub fn is_open(dock: &DockState<Tab>, t: Tab) -> bool {
-    dock.find_tab(&t).is_some()
+/// A real operating-system window holding its own dock of tabs.
+pub struct Win {
+    pub id: u64,
+    pub dock: DockState<Tab>,
+    /// Where and how big it opened (never changes after creation, so the window is not pushed around).
+    pub spawn_pos: Option<[f32; 2]>,
+    pub spawn_size: [f32; 2],
+    /// Where it is now (saved for next time).
+    pub pos: Option<[f32; 2]>,
+    pub size: [f32; 2],
 }
 
-pub fn toggle(dock: &mut DockState<Tab>, t: Tab) {
-    if let Some(path) = dock.find_tab(&t) {
-        dock.remove_tab(path);
-    } else {
-        dock.push_to_focused_leaf(t);
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct WinCfg {
+    pub dock: DockState<Tab>,
+    pub pos: Option<[f32; 2]>,
+    pub size: [f32; 2],
+}
+
+pub enum Cmd {
+    NewWindow(Tab, Option<Pos2>),
+    ToMain(Tab),
+    ToWindow(Tab, u64),
+}
+
+fn default_size(t: Tab) -> [f32; 2] {
+    match t {
+        Tab::Cloud | Tab::Cards | Tab::List => [960.0, 680.0],
+        Tab::Details => [400.0, 720.0],
+        Tab::Folders => [320.0, 720.0],
+        Tab::Filters => [760.0, 300.0],
     }
 }
 
-pub fn open(dock: &mut DockState<Tab>, t: Tab) {
-    if !is_open(dock, t) {
-        dock.push_to_focused_leaf(t);
+pub fn windows_from_cfg(cfg: &[WinCfg], main: &DockState<Tab>) -> Vec<Win> {
+    let mut seen: Vec<Tab> = main.iter_all_tabs().map(|(_, t)| *t).collect();
+    let mut out = Vec::new();
+    for (n, w) in cfg.iter().enumerate() {
+        let mut dock = w.dock.clone();
+        dock.retain_tabs(|t| !seen.contains(t));
+        let tabs: Vec<Tab> = dock.iter_all_tabs().map(|(_, t)| *t).collect();
+        if tabs.is_empty() {
+            continue;
+        }
+        seen.extend(tabs);
+        out.push(Win { id: n as u64 + 1, dock, spawn_pos: w.pos, spawn_size: w.size, pos: w.pos, size: w.size });
     }
+    out
+}
+
+fn find_in(app: &App, t: Tab) -> bool {
+    app.dock.as_ref().is_some_and(|d| d.find_tab(&t).is_some()) || app.windows.iter().any(|w| w.dock.find_tab(&t).is_some())
+}
+
+/// Is this tab open in the main window or any other window?
+pub fn tab_open(app: &App, t: Tab) -> bool {
+    find_in(app, t)
+}
+
+fn take_tab(app: &mut App, t: Tab) -> bool {
+    if let Some(d) = app.dock.as_mut() {
+        if let Some(path) = d.find_tab(&t) {
+            d.remove_tab(path);
+            return true;
+        }
+    }
+    for w in app.windows.iter_mut() {
+        if let Some(path) = w.dock.find_tab(&t) {
+            w.dock.remove_tab(path);
+            return true;
+        }
+    }
+    false
+}
+
+/// Window menu: close the tab wherever it is, or bring it back into the main window.
+pub fn toggle_tab(app: &mut App, t: Tab) {
+    if take_tab(app, t) {
+        return;
+    }
+    app.dock.get_or_insert_with(default_dock).push_to_focused_leaf(t);
+}
+
+fn new_window(app: &mut App, tab: Tab, pos: Option<Pos2>) {
+    app.next_win += 1;
+    let size = default_size(tab);
+    let spawn_pos = pos.map(|p| [p.x - 60.0, p.y - 18.0]);
+    app.windows.push(Win { id: app.next_win, dock: DockState::new(vec![tab]), spawn_pos, spawn_size: size, pos: spawn_pos, size });
+}
+
+fn apply_cmds(app: &mut App) {
+    for c in std::mem::take(&mut app.dock_cmds) {
+        match c {
+            Cmd::NewWindow(t, pos) => {
+                if take_tab(app, t) {
+                    new_window(app, t, pos);
+                }
+            }
+            Cmd::ToMain(t) => {
+                if take_tab(app, t) {
+                    app.dock.get_or_insert_with(default_dock).push_to_focused_leaf(t);
+                }
+            }
+            Cmd::ToWindow(t, id) => {
+                if app.windows.iter().any(|w| w.id == id) && take_tab(app, t) {
+                    if let Some(w) = app.windows.iter_mut().find(|w| w.id == id) {
+                        w.dock.push_to_focused_leaf(t);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Tabs that egui_dock tore into its own floating panels become real windows instead.
+fn harvest(dock: &mut DockState<Tab>) -> Vec<(Vec<Tab>, Option<Pos2>)> {
+    let idx: Vec<_> = dock.iter_surfaces_indexed().filter(|(i, s)| !i.is_main() && matches!(s, Surface::Window(..))).map(|(i, _)| i).collect();
+    let mut out = Vec::new();
+    for i in idx.into_iter().rev() {
+        if let Some(Surface::Window(tree, state)) = dock.remove_surface(i) {
+            let tabs: Vec<Tab> = tree.tabs().copied().collect();
+            if !tabs.is_empty() {
+                out.push((tabs, Some(state.rect().min)));
+            }
+        }
+    }
+    out
 }
 
 struct Viewer<'a> {
     app: &'a mut App,
     th: &'a Theme,
+    /// 0 = the main window
+    win_id: u64,
 }
 
 impl TabViewer for Viewer<'_> {
@@ -81,12 +199,58 @@ impl TabViewer for Viewer<'_> {
         [false, false]
     }
 
+    fn context_menu(&mut self, ui: &mut Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
+        if ui.button("Move to a new window").clicked() {
+            self.app.dock_cmds.push(Cmd::NewWindow(*tab, None));
+            ui.close();
+        }
+        if self.win_id != 0 && ui.button("Move to the main window").clicked() {
+            self.app.dock_cmds.push(Cmd::ToMain(*tab));
+            ui.close();
+        }
+        for (id, title) in self.app.win_list.clone() {
+            if id != self.win_id && ui.button(format!("Move to {title}")).clicked() {
+                self.app.dock_cmds.push(Cmd::ToWindow(*tab, id));
+                ui.close();
+            }
+        }
+    }
+
+    /// Letting go of a tab outside the window it came from turns it into a window of its own.
+    fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
+        let ctx = &response.ctx;
+        if response.dragged() {
+            if let Some(p) = ctx.input(|i| i.pointer.latest_pos()) {
+                self.app.tab_drag_last = Some(p);
+            }
+        }
+        if response.drag_stopped() {
+            let now = ctx.input(|i| i.pointer.latest_pos());
+            let inside = now.is_some_and(|p| ctx.content_rect().contains(p));
+            if !inside {
+                let local = now.or(self.app.tab_drag_last);
+                let origin = ctx.input(|i| i.viewport().inner_rect).map(|r| r.min);
+                let pos = local.map(|p| origin.map(|o| o + p.to_vec2()).unwrap_or(p));
+                self.app.dock_cmds.push(Cmd::NewWindow(*tab, pos));
+            }
+            self.app.tab_drag_last = None;
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
         let (app, th) = (&mut *self.app, self.th);
+        // a tab that has just opened or come to the front fades in
+        let k = crate::anim::fade_in(ui.ctx(), egui::Id::new(("tab-fade", *tab as u8)));
+        ui.set_opacity(0.25 + 0.75 * k);
         match tab {
             Tab::Folders => sidebar(app, ui, th),
             Tab::Filters => super::filters_tab(app, ui, th),
-            Tab::Details => detail(app, ui, th),
+            Tab::Details => {
+                // the panel's content fades in whenever a different file is selected
+                let k = crate::anim::fade_in(ui.ctx(), egui::Id::new(("detail-fade", app.selected.clone())));
+                ui.set_opacity((0.25 + 0.75 * k) * ui.opacity());
+                detail(app, ui, th)
+            }
             Tab::Cards => {
                 cards_toolbar(app, ui, th);
                 super::cards_view(app, ui, th);
@@ -140,9 +304,6 @@ fn cloud_toolbar(app: &mut App, ui: &mut Ui, th: &Theme) {
             app.cfg.group_by = g;
             app.dirty = true;
             app.save_config();
-        }
-        if super::chip(ui, th, "Animation…", false, None).clicked() {
-            app.dialog = Some(crate::Dialog::Interp);
         }
     });
     ui.add_space(4.0);
@@ -204,34 +365,108 @@ fn dock_style(th: &Theme, ui: &Ui) -> Style {
     s
 }
 
+fn show_dock(app: &mut App, dock: &mut DockState<Tab>, ui: &mut Ui, th: &Theme, win_id: u64) {
+    let style = dock_style(th, ui);
+    let mut viewer = Viewer { app, th, win_id };
+    DockArea::new(dock)
+        .id(egui::Id::new(("txtdeck-dock", win_id)))
+        .style(style)
+        .show_close_buttons(true)
+        .show_add_buttons(false)
+        .show_window_close_buttons(true)
+        .show_window_collapse_buttons(false)
+        .draggable_tabs(true)
+        .show_inside(ui, &mut viewer);
+}
+
+fn show_window(app: &mut App, w: &mut Win, ctx: &egui::Context, th: &Theme, closed: &mut Vec<u64>) {
+    let names: Vec<&str> = w.dock.iter_all_tabs().map(|(_, t)| t.title()).collect();
+    let mut b = ViewportBuilder::default()
+        .with_title(format!("{} - TxtDeck", names.join(", ")))
+        .with_inner_size(w.spawn_size)
+        .with_min_inner_size([300.0, 220.0])
+        .with_icon(egui::IconData { rgba: include_bytes!("../../assets/icon64.rgba").to_vec(), width: 64, height: 64 });
+    if let Some(p) = w.spawn_pos {
+        b = b.with_position(p);
+    }
+    let id = ViewportId::from_hash_of(("txtdeck-win", w.id));
+    let wid = w.id;
+    ctx.show_viewport_immediate(id, b, |ui, _class| {
+        let (close, outer, inner) = ui.ctx().input(|i| {
+            let v = i.viewport();
+            (v.close_requested(), v.outer_rect, v.inner_rect)
+        });
+        if close {
+            closed.push(wid);
+        }
+        if let Some(r) = outer {
+            w.pos = Some([r.min.x, r.min.y]);
+        }
+        if let Some(r) = inner {
+            w.size = [r.width(), r.height()];
+        }
+        egui::CentralPanel::default().frame(Frame::new().fill(th.bg).inner_margin(Margin::same(4))).show(ui, |ui| show_dock(app, &mut w.dock, ui, th, wid));
+    });
+}
+
 pub fn show(app: &mut App, ui: &mut Ui, th: &Theme) {
-    let mut dock = app.dock.take().unwrap_or_else(default_dock);
+    let ctx = ui.ctx().clone();
     if app.dock_reset {
-        dock = default_dock();
+        app.dock = Some(default_dock());
+        app.windows.clear();
         app.dock_reset = false;
     }
-    if app.focus_search {
-        open(&mut dock, Tab::Filters);
+    let mut dock = app.dock.take().unwrap_or_else(default_dock);
+    if app.focus_search && !tab_open(app, Tab::Filters) && dock.find_tab(&Tab::Filters).is_none() {
+        dock.push_to_focused_leaf(Tab::Filters);
     }
-    let style = dock_style(th, ui);
-    {
-        let mut viewer = Viewer { app, th };
-        DockArea::new(&mut dock)
-            .style(style)
-            .show_close_buttons(true)
-            .show_add_buttons(false)
-            .show_window_close_buttons(true)
-            .show_window_collapse_buttons(false)
-            .draggable_tabs(true)
-            .show_inside(ui, &mut viewer);
+    app.win_list = app.windows.iter().map(|w| (w.id, format!("window {}", w.id))).collect();
+    show_dock(app, &mut dock, ui, th, 0);
+
+    // the other windows
+    let mut wins = std::mem::take(&mut app.windows);
+    let mut closed: Vec<u64> = Vec::new();
+    for w in wins.iter_mut() {
+        show_window(app, w, &ctx, th, &mut closed);
     }
-    // save the arrangement when it changed (compared as text, which is cheap for a handful of tabs)
-    if let Ok(now) = serde_json::to_string(&dock) {
+    // a window that was closed (or emptied) hands its tabs back to the main window
+    for w in wins.iter_mut() {
+        let empty = w.dock.iter_all_tabs().next().is_none();
+        if closed.contains(&w.id) {
+            let tabs: Vec<Tab> = w.dock.iter_all_tabs().map(|(_, t)| *t).collect();
+            for t in tabs {
+                dock.push_to_first_leaf(t);
+            }
+        }
+        if empty || closed.contains(&w.id) {
+            w.dock = DockState::new(Vec::new());
+        }
+    }
+    wins.retain(|w| w.dock.iter_all_tabs().next().is_some());
+    // tabs egui_dock floated inside a window become real windows
+    let mut torn = harvest(&mut dock);
+    for w in wins.iter_mut() {
+        torn.extend(harvest(&mut w.dock));
+    }
+    app.dock = Some(dock);
+    app.windows = wins;
+    for (tabs, pos) in torn {
+        for (n, t) in tabs.into_iter().enumerate() {
+            let off = n as f32 * 24.0;
+            new_window(app, t, pos.map(|p| p + egui::vec2(off, off)));
+        }
+    }
+    apply_cmds(app);
+    app.windows.retain(|w| w.dock.iter_all_tabs().next().is_some());
+
+    // save the arrangement when it changed
+    let snapshot = (app.dock.clone(), app.windows.iter().map(|w| (w.dock.clone(), w.pos, w.size)).collect::<Vec<_>>());
+    if let Ok(now) = serde_json::to_string(&snapshot) {
         if app.dock_json != now {
             app.dock_json = now;
-            app.cfg.dock = Some(dock.clone());
+            app.cfg.dock = app.dock.clone();
+            app.cfg.windows = app.windows.iter().map(|w| WinCfg { dock: w.dock.clone(), pos: w.pos, size: w.size }).collect();
             app.save_config();
         }
     }
-    app.dock = Some(dock);
 }
