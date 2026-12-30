@@ -1,24 +1,43 @@
 # TxtDeck
 
-A very light Windows dashboard for a folder of plain text files. Tag, categorize, search and
-link them; double-click (or press Enter) and the file opens in Notepad / your default editor.
+A very light Windows notes dashboard over plain text files. It never stores your notes anywhere else:
+files stay where they are, open in Notepad (or your default editor), and everything TxtDeck adds
+(categories, tags, colors) lives in one hidden `.txtdeck.json` in your primary folder.
 
-## Get the .exe
-Option A (no setup): push this folder to a GitHub repo, open Actions > "Build Windows exe" > Run workflow,
-then download the `TxtDeck-windows` artifact (`txtdeck.exe`).
+## Build (Windows)
+Push to GitHub and run the **build** workflow (`.github/workflows/build.yml`), or locally:
+`cargo build --release` -> `target/release/txtdeck.exe` (one portable file).
 
-Option B (local): install Rust from https://rustup.rs, then
-    cargo build --release
-The exe is `target\release\txtdeck.exe`. It is one portable file; pin it to the taskbar directly.
+## Views (each one is a dockable tab)
+- **Cards**, **Cloud** (3D) and **List**, plus **Folders**, **Search & filters** and **Details**.
+- Drag any tab's title next to, above or below another panel, or out of the window to float it.
+  The **Window** menu lists every tab so closed ones come back; *Reset layout* restores the default.
 
-## Use
-- First start: choose or drop your notes folder (one root, real folders on disk).
-- Tags and categories are stored in a hidden `.txtdeck.json` in that root. Your .txt files are never modified.
-- Link files by writing `[[File Name]]` (also `[[File|alias]]`, `[[File#heading]]`) inside any text file.
-- Ctrl+K search (names, tags and file contents). Esc clears. Enter opens the selected file.
-- Cloud view: drag to rotate, scroll to zoom, hover anything for details, click a tag to light up its files.
-- Settings are saved in `txtdeck-settings.json` beside the exe (or `%APPDATA%\TxtDeck`). Override with env var `TXTDECK_CONFIG`.
+## Cloud
+- Left-drag rotates without limit (no pole). Preferences chooses whether it turns around the point you
+  pressed or around the middle of the scene. Right-drag pans, scroll zooms.
+- Clouds nest: a sub-folder (or sub-category, written `Parent/Child`) sits inside its parent.
+  *Folders / Categories* switches live; every point glides to its new place and links stay drawn.
+- Placement inside a cloud (Preferences > Cloud file placement): linked files cluster, newest in the
+  middle, or an even spiral.
+- Point color = category (or a color you picked); each tag adds a moving sheen in the tag's color.
+- **Right-click** a point, link, cloud or empty space: open, delete (Recycle Bin), new file/folder/category,
+  change point / link / category / tag / cloud colors.
+- **Move things:** hold the left button on a point or cloud, then also press the right button and drag.
+  The cloud under the cursor lights up. Release to drop: in Folder mode the real file or folder moves on disk,
+  in Category mode the category changes.
 
-## Status
-Developed and tested on Linux (12 unit tests, UI screenshots under a virtual display).
-The Windows-only code (folder picker, opening via Windows, send-to-back, hidden attribute) has not been run on Windows.
+## Links
+Link files from the Details panel. TxtDeck writes them as one line of `[[links]]` at the top of the file,
+followed by two newlines and the original text. Links you typed in the text are never touched.
+
+## Edit menu
+Undo / redo (Ctrl+Z, Ctrl+Y) cover tags, categories, colors, links, moves and deletes, up to 25 steps.
+
+## Preferences
+After-open behavior, Dark/Light, rescan period, rotation pivot, placement mode, and **Animation**:
+presets plus a Bezier curve editor where you can save your own curves.
+
+## Look
+Accent color is Malachite `#0BDA51`. The app icon is `assets/icon.ico` (embedded in the .exe by `build.rs` on Windows)
+and `assets/icon64.rgba` (the window/taskbar icon while running).

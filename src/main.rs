@@ -1,14 +1,15 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod anim;
 mod cloud;
 mod model;
 mod ui;
 
 use eframe::egui::{self, Color32};
-use model::{Editor, FileRec, Graph, Store};
+use model::{Editor, FileRec, Graph, Mounts, Snap, Store};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -32,6 +33,16 @@ pub enum View {
     #[default]
     Cards,
     Cloud,
+    List,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Pivot {
+    /// Rotate around the point you pressed on (the file, cloud or spot under the cursor).
+    #[default]
+    PressPoint,
+    /// Always rotate around the middle of the scene.
+    Origin,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -53,6 +64,19 @@ pub enum SortKey {
 #[serde(default)]
 pub struct Config {
     pub root: Option<String>,
+    /// Extra connected folders (the metadata file still lives in `root`).
+    pub extra_roots: Vec<String>,
+    /// Minutes between automatic rescans; 0 = off (the folder watcher still runs).
+    pub rescan_mins: u32,
+    pub pivot: Pivot,
+    pub cloud_layout: cloud::PosMode,
+    pub show_side: bool,
+    pub show_detail: bool,
+    pub show_activity: bool,
+    pub show_status: bool,
+    /// Where every panel and view sits (None = the default arrangement).
+    pub dock: Option<egui_dock::DockState<ui::Tab>>,
+    pub interp: anim::InterpCfg,
     pub after_open: AfterOpen,
     pub editor: Editor,
     pub dark: bool,
@@ -66,6 +90,16 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             root: None,
+            extra_roots: Vec::new(),
+            rescan_mins: 5,
+            pivot: Pivot::PressPoint,
+            cloud_layout: cloud::PosMode::Linked,
+            show_side: true,
+            show_detail: true,
+            show_activity: true,
+            show_status: true,
+            dock: None,
+            interp: anim::InterpCfg::default(),
             after_open: AfterOpen::Stay,
             editor: Editor::System,
             dark: true,
@@ -114,12 +148,14 @@ pub enum Cmd {
 
 pub struct Snapshot {
     pub files: Vec<Arc<FileRec>>,
+    /// Every folder (including empty ones), as display paths.
+    pub dirs: Vec<String>,
     /// True once every file's content has been read.
     pub done: bool,
     pub ms: u64,
 }
 
-fn spawn_worker(root: PathBuf, ctx: egui::Context) -> (Sender<Cmd>, Receiver<Snapshot>) {
+fn spawn_worker(mounts: Mounts, ctx: egui::Context) -> (Sender<Cmd>, Receiver<Snapshot>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
     let (snap_tx, snap_rx) = mpsc::channel::<Snapshot>();
     let _ = cmd_tx.send(Cmd::Scan);
@@ -130,7 +166,7 @@ fn spawn_worker(root: PathBuf, ctx: egui::Context) -> (Sender<Cmd>, Receiver<Sna
             if cmd_rx.recv().is_err() {
                 return;
             }
-            // wait until the folder has been quiet for a moment (editors write in bursts)
+            // wait until the folders have been quiet for a moment (editors write in bursts)
             loop {
                 match cmd_rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(_) => continue,
@@ -139,15 +175,21 @@ fn spawn_worker(root: PathBuf, ctx: egui::Context) -> (Sender<Cmd>, Receiver<Sna
                 }
             }
             let t0 = Instant::now();
-            let walked: Vec<_> = model::walk(&root)
-                .into_iter()
-                .filter(|w| rejected.get(&w.rel) != Some(&(w.size, w.mtime)))
-                .collect();
+            let mut walked: Vec<model::Walked> = Vec::new();
+            let mut dirs: Vec<String> = Vec::new();
+            for m in &mounts.0 {
+                let (w, d) = model::walk(m);
+                walked.extend(w);
+                dirs.extend(d);
+            }
+            walked.retain(|w| rejected.get(&w.rel) != Some(&(w.size, w.mtime)));
+            walked.sort_by(|a, b| a.rel.cmp(&b.rel));
+            dirs.sort();
             let mut next: HashMap<String, Arc<FileRec>> = HashMap::new();
             let mut todo = Vec::new();
             for w in &walked {
                 match cache.get(&w.rel) {
-                    Some(c) if c.loaded && c.size == w.size && c.mtime == w.mtime => {
+                    Some(c) if c.loaded && c.size == w.size && c.mtime == w.mtime && c.abs == w.abs => {
                         next.insert(w.rel.clone(), c.clone());
                     }
                     _ => {
@@ -160,14 +202,14 @@ fn spawn_worker(root: PathBuf, ctx: egui::Context) -> (Sender<Cmd>, Receiver<Sna
                 walked.iter().filter_map(|w| next.get(&w.rel).cloned()).collect()
             };
             let send = |files: Vec<Arc<FileRec>>, done: bool, t0: Instant| {
-                let _ = snap_tx.send(Snapshot { files, done, ms: t0.elapsed().as_millis() as u64 });
+                let _ = snap_tx.send(Snapshot { files, dirs: dirs.clone(), done, ms: t0.elapsed().as_millis() as u64 });
                 ctx.request_repaint();
             };
             send(collect(&next), todo.is_empty(), t0);
             let total = todo.len();
             for (n, chunk) in todo.chunks(120).enumerate() {
                 for w in chunk {
-                    match model::load(&root, w) {
+                    match model::load(w) {
                         Some(rec) => {
                             next.insert(w.rel.clone(), Arc::new(rec));
                         }
@@ -186,8 +228,9 @@ fn spawn_worker(root: PathBuf, ctx: egui::Context) -> (Sender<Cmd>, Receiver<Sna
     (cmd_tx, snap_rx)
 }
 
-fn start_watcher(root: &Path, tx: Sender<Cmd>) -> Option<RecommendedWatcher> {
-    let base = root.to_path_buf();
+fn start_watcher(mounts: &Mounts, tx: Sender<Cmd>) -> Option<RecommendedWatcher> {
+    let bases: Vec<PathBuf> = mounts.0.iter().map(|m| m.path.clone()).collect();
+    let check = bases.clone();
     let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(ev) = res else {
             let _ = tx.send(Cmd::Scan);
@@ -197,7 +240,8 @@ fn start_watcher(root: &Path, tx: Sender<Cmd>) -> Option<RecommendedWatcher> {
             return;
         }
         let relevant = ev.paths.iter().any(|p| {
-            let rel = p.strip_prefix(&base).unwrap_or(p);
+            let base = check.iter().find(|b| p.starts_with(b));
+            let rel = base.and_then(|b| p.strip_prefix(b).ok()).unwrap_or(p);
             !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
         });
         if relevant {
@@ -205,8 +249,11 @@ fn start_watcher(root: &Path, tx: Sender<Cmd>) -> Option<RecommendedWatcher> {
         }
     })
     .ok()?;
-    w.watch(root, RecursiveMode::Recursive).ok()?;
-    Some(w)
+    let mut any = false;
+    for b in &bases {
+        any |= w.watch(b, RecursiveMode::Recursive).is_ok();
+    }
+    any.then_some(w)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -218,18 +265,38 @@ pub struct Derived {
     pub cards: Vec<usize>,
     /// Passes folder + category + search filters.
     pub visible: Vec<bool>,
+    /// Passes category + search filters (the List view has its own folder tree).
+    pub visible_no_folder: Vec<bool>,
     /// Has the lit tag (true for everything when no tag is lit).
     pub lit: Vec<bool>,
     pub cat_of: Vec<Option<usize>>,
+    /// All category paths (index = `cat_of` value) and their colors (0xRRGGBB).
+    pub cats: Vec<String>,
+    pub cat_rgb: Vec<u32>,
     /// (folder path, files inside including sub-folders)
     pub folders: Vec<(String, usize)>,
     pub tags: Vec<(String, usize)>,
+    /// Cloud of each file, and the clouds themselves (parents before children).
     pub group_of: Vec<usize>,
-    pub group_names: Vec<String>,
-    pub layout: cloud::Layout,
+    pub groups: Vec<Group>,
+    pub layout: Arc<cloud::Layout>,
+    /// Identifies what the layout was computed from (see `layout_sig`).
+    pub layout_sig: u64,
     pub activity: [u32; 30],
     pub max_size: u64,
     pub now: i64,
+}
+
+/// One cloud in the cloud view.
+#[derive(Clone, Debug)]
+pub struct Group {
+    /// Shown name.
+    pub label: String,
+    /// Folder path (display form) or category path; "" for the root / uncategorized cloud.
+    pub path: String,
+    pub parent: Option<usize>,
+    /// The root cloud, a connected base folder and "Uncategorized" cannot be moved.
+    pub fixed: bool,
 }
 
 pub fn now_secs() -> i64 {
@@ -244,38 +311,64 @@ pub struct Filters {
     pub tag: Option<String>,
 }
 
-pub fn derive(files: &[Arc<FileRec>], store: &Store, cfg: &Config, f: &Filters) -> Derived {
+/// A file is in category `c` when its category is `c` or anything below it.
+pub fn category_matches(cat: Option<&str>, c: &str) -> bool {
+    cat.is_some_and(|x| x == c || x.starts_with(&format!("{c}/")))
+}
+
+pub fn derive(
+    files: &[Arc<FileRec>],
+    dirs: &[String],
+    graph: &Graph,
+    mounts: &Mounts,
+    store: &Store,
+    cfg: &Config,
+    f: &Filters,
+    prev: Option<&Derived>,
+) -> Derived {
     let now = now_secs();
     let n = files.len();
+    let cats = store.category_paths();
+    let top_order: Vec<&str> = store.categories.iter().filter(|c| !c.contains('/')).map(String::as_str).collect();
+    let cat_rgb: Vec<u32> = cats
+        .iter()
+        .map(|c| {
+            // own color, else the nearest ancestor's, else the palette slot of its top-level category
+            let mut cur = c.as_str();
+            loop {
+                if let Some(v) = store.color(&format!("cat:{cur}")) {
+                    break v;
+                }
+                match cur.rsplit_once('/') {
+                    Some((a, _)) => cur = a,
+                    None => break model::CAT_PALETTE[top_order.iter().position(|t| *t == cur).unwrap_or(0) % 8],
+                }
+            }
+        })
+        .collect();
     let cat_of: Vec<Option<usize>> = files
         .iter()
-        .map(|x| {
-            store
-                .meta(&x.rel)
-                .and_then(|m| m.category.as_ref())
-                .and_then(|c| store.categories.iter().position(|s| s == c))
-        })
+        .map(|x| store.meta(&x.key).and_then(|m| m.category.as_ref()).and_then(|c| cats.iter().position(|s| s == c)))
         .collect();
 
     let terms: Vec<String> = f.search.to_lowercase().split_whitespace().map(str::to_string).collect();
     let mut visible = vec![true; n];
+    let mut visible_no_folder = vec![true; n];
     let mut lit = vec![true; n];
     for (i, x) in files.iter().enumerate() {
-        let meta = store.meta(&x.rel);
-        if let Some(fo) = &f.folder {
-            if !(x.folder == *fo || x.folder.starts_with(&format!("{fo}/"))) {
-                visible[i] = false;
-            }
-        }
-        if let Some(c) = &f.category {
-            if meta.and_then(|m| m.category.as_ref()) != Some(c) {
-                visible[i] = false;
-            }
-        }
+        let meta = store.meta(&x.key);
+        let folder_ok = match &f.folder {
+            Some(fo) => x.folder == *fo || x.folder.starts_with(&format!("{fo}/")),
+            None => true,
+        };
+        let cat_ok = match &f.category {
+            Some(c) => category_matches(meta.and_then(|m| m.category.as_deref()), c),
+            None => true,
+        };
         if let Some(t) = &f.tag {
             lit[i] = meta.map(|m| m.tags.contains(t)).unwrap_or(false);
         }
-        if visible[i] && !terms.is_empty() {
+        let search_ok = terms.is_empty() || {
             let mut hay = x.name.to_lowercase();
             if let Some(m) = meta {
                 for t in &m.tags {
@@ -287,8 +380,10 @@ pub fn derive(files: &[Arc<FileRec>], store: &Store, cfg: &Config, f: &Filters) 
                     hay.push_str(&c.to_lowercase());
                 }
             }
-            visible[i] = terms.iter().all(|t| hay.contains(t.as_str()) || x.lower.contains(t.as_str()));
-        }
+            terms.iter().all(|t| hay.contains(t.as_str()) || x.lower.contains(t.as_str()))
+        };
+        visible_no_folder[i] = cat_ok && search_ok;
+        visible[i] = folder_ok && cat_ok && search_ok;
     }
 
     let mut cards: Vec<usize> = (0..n).filter(|&i| visible[i]).collect();
@@ -302,6 +397,16 @@ pub fn derive(files: &[Arc<FileRec>], store: &Store, cfg: &Config, f: &Filters) 
     }
 
     let mut fc: BTreeMap<String, usize> = BTreeMap::new();
+    for d in dirs {
+        let mut path = String::new();
+        for part in d.split('/').filter(|p| !p.is_empty()) {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(part);
+            fc.entry(path.clone()).or_default();
+        }
+    }
     for x in files {
         let mut path = String::new();
         for part in x.folder.split('/').filter(|p| !p.is_empty()) {
@@ -314,40 +419,64 @@ pub fn derive(files: &[Arc<FileRec>], store: &Store, cfg: &Config, f: &Filters) 
     }
 
     // clouds
-    let (group_of, group_names): (Vec<usize>, Vec<String>) = match cfg.group_by {
+    let folders: Vec<(String, usize)> = fc.into_iter().collect();
+    let mut groups: Vec<Group> = Vec::new();
+    let group_of: Vec<usize> = match cfg.group_by {
         GroupBy::Folder => {
-            let mut names: Vec<String> = files.iter().map(|x| x.folder.clone()).collect();
-            names.sort();
-            names.dedup();
-            let idx: HashMap<&str, usize> = names.iter().enumerate().map(|(i, s)| (s.as_str(), i)).collect();
-            let g: Vec<usize> = files.iter().map(|x| idx[x.folder.as_str()]).collect();
-            let shown = names.iter().map(|s| if s.is_empty() { "(root)".to_string() } else { s.clone() }).collect();
-            (g, shown)
+            groups.push(Group { label: "(root)".into(), path: String::new(), parent: None, fixed: true });
+            let mut idx: HashMap<String, usize> = HashMap::new();
+            for (p, _) in &folders {
+                let base = mounts.is_base(p);
+                let parent = if base { None } else { p.rsplit_once('/').and_then(|(a, _)| idx.get(a).copied()) };
+                let label = p.rsplit('/').next().unwrap_or(p).to_string();
+                idx.insert(p.clone(), groups.len());
+                groups.push(Group { label, path: p.clone(), parent, fixed: base });
+            }
+            files.iter().map(|x| if x.folder.is_empty() { 0 } else { idx.get(&x.folder).copied().unwrap_or(0) }).collect()
         }
         GroupBy::Category => {
-            let mut names: Vec<String> = store.categories.clone();
-            names.push("Uncategorized".into());
-            let g: Vec<usize> = cat_of.iter().map(|c| c.unwrap_or(names.len() - 1)).collect();
-            // drop empty groups, keep order
-            let mut used: Vec<bool> = vec![false; names.len()];
-            for &i in &g {
-                used[i] = true;
+            let mut idx: HashMap<String, usize> = HashMap::new();
+            for c in &cats {
+                let parent = c.rsplit_once('/').and_then(|(a, _)| idx.get(a).copied());
+                let label = c.rsplit('/').next().unwrap_or(c).to_string();
+                idx.insert(c.clone(), groups.len());
+                groups.push(Group { label, path: c.clone(), parent, fixed: false });
             }
-            let remap: Vec<usize> = used
-                .iter()
-                .scan(0usize, |acc, &u| {
-                    let r = *acc;
-                    if u {
-                        *acc += 1;
-                    }
-                    Some(r)
-                })
-                .collect();
-            let kept: Vec<String> = names.iter().zip(&used).filter(|(_, u)| **u).map(|(s, _)| s.clone()).collect();
-            (g.iter().map(|&i| remap[i]).collect::<Vec<usize>>(), kept)
+            let none = groups.len();
+            groups.push(Group { label: "Uncategorized".into(), path: String::new(), parent: None, fixed: true });
+            cat_of.iter().map(|c| c.unwrap_or(none)).collect()
         }
     };
-    let layout = cloud::layout(&group_of, group_names.len());
+
+    // The layout only depends on structure, not on filters, so it is reused while that is unchanged.
+    let links: Vec<(usize, usize)> = (0..files.len()).flat_map(|i| graph.out.get(i).into_iter().flatten().map(move |&j| (i, j))).collect();
+    let mut age: Vec<f32> = vec![0.0; n];
+    if cfg.cloud_layout == cloud::PosMode::Age && n > 1 {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(files[i].mtime));
+        for (rank, &i) in order.iter().enumerate() {
+            age[i] = rank as f32 / (n - 1) as f32;
+        }
+    }
+    let layout_sig = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cfg.cloud_layout.hash(&mut h);
+        group_of.hash(&mut h);
+        groups.iter().map(|g| g.parent).collect::<Vec<_>>().hash(&mut h);
+        links.hash(&mut h);
+        if cfg.cloud_layout == cloud::PosMode::Age {
+            files.iter().map(|x| x.mtime).collect::<Vec<_>>().hash(&mut h);
+        }
+        h.finish()
+    };
+    let layout = match prev {
+        Some(p) if p.layout_sig == layout_sig && !p.groups.is_empty() => p.layout.clone(),
+        _ => {
+            let parents: Vec<Option<usize>> = groups.iter().map(|g| g.parent).collect();
+            Arc::new(cloud::layout(&cloud::Input { parents: &parents, group_of: &group_of, links: &links, age: &age, mode: cfg.cloud_layout }))
+        }
+    };
 
     let mut activity = [0u32; 30];
     for x in files {
@@ -360,13 +489,17 @@ pub fn derive(files: &[Arc<FileRec>], store: &Store, cfg: &Config, f: &Filters) 
     Derived {
         cards,
         visible,
+        visible_no_folder,
         lit,
         cat_of,
-        folders: fc.into_iter().collect(),
+        cats,
+        cat_rgb,
+        folders,
         tags: store.all_tags(),
         group_of,
-        group_names,
+        groups,
         layout,
+        layout_sig,
         activity,
         max_size: files.iter().map(|x| x.size).max().unwrap_or(1).max(1),
         now,
@@ -377,11 +510,75 @@ pub fn derive(files: &[Arc<FileRec>], store: &Store, cfg: &Config, f: &Filters) 
 // App
 // ---------------------------------------------------------------------------------------------
 
+/// What a color belongs to (and the key it is stored under).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ColorTarget {
+    Category(String),
+    Tag(String),
+    /// store key of the file
+    Point(String),
+    /// store keys of the two files
+    Link(String, String),
+    /// display path of the folder
+    Folder(String),
+}
+
+impl ColorTarget {
+    pub fn key(&self) -> String {
+        match self {
+            ColorTarget::Category(c) => format!("cat:{c}"),
+            ColorTarget::Tag(t) => format!("tag:{t}"),
+            ColorTarget::Point(k) => format!("file:{k}"),
+            ColorTarget::Link(a, b) => format!("link:{a}>{b}"),
+            ColorTarget::Folder(p) => format!("folder:{p}"),
+        }
+    }
+    pub fn title(&self) -> String {
+        match self {
+            ColorTarget::Category(c) => format!("Category color · {c}"),
+            ColorTarget::Tag(t) => format!("Tag color · #{t}"),
+            ColorTarget::Point(_) => "Point color".into(),
+            ColorTarget::Link(..) => "Link color".into(),
+            ColorTarget::Folder(p) => format!("Cloud color · {}", if p.is_empty() { "(root)" } else { p }),
+        }
+    }
+}
+
+/// What the user grabbed in the cloud view.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DragKind {
+    /// display path of the file
+    Node(String),
+    /// index of the cloud
+    Group(usize),
+}
+
+/// What a right click in the cloud view landed on.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CloudTarget {
+    Node(String),
+    Link(String, String),
+    Group(usize),
+    Space,
+}
+
+pub enum Dialog {
+    Color { target: ColorTarget, color: Color32, started: bool },
+    NewCategory { parent: String, name: String, error: String },
+    NewFile { name: String, folder: String, category: Option<String>, error: String },
+    NewFolder { name: String, parent: String, error: String },
+    ConfirmDelete { rel: String },
+    Interp,
+}
+
 pub struct App {
     pub cfg: Config,
     pub cfg_path: PathBuf,
+    pub mounts: Mounts,
+    /// The main folder (holds `.txtdeck.json`).
     pub root: Option<PathBuf>,
     pub files: Arc<Vec<Arc<FileRec>>>,
+    pub dirs: Vec<String>,
     pub graph: Arc<Graph>,
     pub store: Store,
     pub store_dirty: bool,
@@ -390,21 +587,50 @@ pub struct App {
     pub dirty: bool,
     pub filters: Filters,
     pub selected: Option<String>,
+    /// Folder that "new file" goes to (display path, "" = root).
+    pub sel_folder: Option<String>,
     pub cam: cloud::Camera,
+    pub dock: Option<egui_dock::DockState<ui::Tab>>,
+    pub dock_json: String,
+    pub dock_reset: bool,
+    pub anim: anim::Anim,
+    /// new key -> old key for files that were just moved (so they glide from where they were)
+    pub key_alias: HashMap<String, String>,
+    /// where a dragged file was let go: (old key, spot in the scene, time)
+    pub drop_from: Option<(String, cloud::V3, f64)>,
+    pub zoom_goal: f32,
+    pub interp_preview: Option<f64>,
+    pub interp_name: String,
+    #[cfg(debug_assertions)]
+    pub shot_dialog_done: bool,
+    pub rot_pivot: Option<cloud::V3>,
     pub status: String,
     pub scan_done: bool,
     pub scan_ms: u64,
+    pub last_scan: Instant,
     pub worker: Option<(Sender<Cmd>, Receiver<Snapshot>)>,
     pub watcher: Option<RecommendedWatcher>,
     pub sent_back: bool,
     pub root_input: String,
     pub new_tag: String,
     pub new_cat: String,
+    pub link_query: String,
     pub focus_search: bool,
     pub show_all_tags: bool,
-    pub picker: Option<Receiver<Option<PathBuf>>>,
+    /// (adding an extra folder?, result)
+    pub picker: Option<(bool, Receiver<Option<PathBuf>>)>,
+    pub undo: Vec<Snap>,
+    pub redo: Vec<Snap>,
+    pub dialog: Option<Dialog>,
+    pub list_collapsed: HashSet<String>,
+    pub cloud_menu: Option<CloudTarget>,
+    pub cloud_drag: Option<DragKind>,
+    pub press_hit: Option<DragKind>,
+    pub drag_ended: bool,
     pub ctx: egui::Context,
 }
+
+const UNDO_LIMIT: usize = 25;
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> App {
@@ -413,41 +639,65 @@ impl App {
         ui::setup_fonts(&cc.egui_ctx);
         ui::apply_theme(&cc.egui_ctx, cfg.dark);
         let args: Vec<String> = std::env::args().skip(1).collect();
-        let start = args
-            .first()
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .or_else(|| cfg.root.as_ref().map(PathBuf::from).filter(|p| p.is_dir()));
+        let arg_root = args.first().map(PathBuf::from).filter(|p| p.is_dir());
+        let start = arg_root.clone().or_else(|| cfg.root.as_ref().map(PathBuf::from).filter(|p| p.is_dir()));
+        let cfg_dock = cfg.dock.clone();
         let mut app = App {
             cfg,
             cfg_path,
+            mounts: Mounts::default(),
             root: None,
             files: Arc::new(Vec::new()),
+            dirs: Vec::new(),
             graph: Arc::new(Graph::default()),
             store: Store::default(),
             store_dirty: false,
             last_save: Instant::now(),
-            derived: Arc::new(derive(&[], &Store::default(), &Config::default(), &Filters::default())),
+            derived: Arc::new(derive(&[], &[], &Graph::default(), &Mounts::default(), &Store::default(), &Config::default(), &Filters::default(), None)),
             dirty: false,
             filters: Filters::default(),
             selected: None,
+            sel_folder: None,
             cam: cloud::Camera::default(),
+            dock: cfg_dock,
+            dock_json: String::new(),
+            dock_reset: false,
+            anim: anim::Anim::default(),
+            key_alias: HashMap::new(),
+            drop_from: None,
+            zoom_goal: 1.25,
+            interp_preview: None,
+            interp_name: String::new(),
+            #[cfg(debug_assertions)]
+            shot_dialog_done: false,
+            rot_pivot: None,
             status: String::new(),
             scan_done: false,
             scan_ms: 0,
+            last_scan: Instant::now(),
             worker: None,
             watcher: None,
             sent_back: false,
             root_input: String::new(),
             new_tag: String::new(),
             new_cat: String::new(),
+            link_query: String::new(),
             focus_search: false,
             show_all_tags: false,
             picker: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            dialog: None,
+            list_collapsed: HashSet::new(),
+            cloud_menu: None,
+            cloud_drag: None,
+            press_hit: None,
+            drag_ended: false,
             ctx: cc.egui_ctx.clone(),
         };
         if let Some(p) = start {
-            app.set_root(p);
+            let keep = arg_root.is_none();
+            app.set_root(p, keep);
         }
         app
     }
@@ -458,30 +708,65 @@ impl App {
         }
     }
 
-    pub fn set_root(&mut self, path: PathBuf) {
+    /// Choose the main folder. `keep_extras`: keep the connected extra folders from the settings.
+    pub fn set_root(&mut self, path: PathBuf, keep_extras: bool) {
         self.flush_store();
-        self.watcher = None;
-        self.worker = None;
         self.store = Store::load(&path);
-        self.files = Arc::new(Vec::new());
-        self.graph = Arc::new(Graph::default());
+        self.undo.clear();
+        self.redo.clear();
         self.filters = Filters::default();
         self.selected = None;
-        self.scan_done = false;
+        self.sel_folder = None;
         self.cfg.root = Some(path.to_string_lossy().to_string());
+        if !keep_extras {
+            self.cfg.extra_roots.clear();
+        }
         self.root_input = path.to_string_lossy().to_string();
+        self.root = Some(path);
         self.save_config();
-        let (tx, rx) = spawn_worker(path.clone(), self.ctx.clone());
-        self.watcher = start_watcher(&path, tx.clone());
+        self.restart_scan();
+    }
+
+    /// (Re)start the scanner and watcher for the current set of connected folders.
+    fn restart_scan(&mut self) {
+        let Some(root) = self.root.clone() else { return };
+        self.watcher = None;
+        self.worker = None;
+        let extras: Vec<PathBuf> = self.cfg.extra_roots.iter().map(PathBuf::from).filter(|p| p.is_dir()).collect();
+        self.mounts = Mounts::new(&root, &extras);
+        self.files = Arc::new(Vec::new());
+        self.dirs.clear();
+        self.graph = Arc::new(Graph::default());
+        self.scan_done = false;
+        let (tx, rx) = spawn_worker(self.mounts.clone(), self.ctx.clone());
+        self.watcher = start_watcher(&self.mounts, tx.clone());
         if self.watcher.is_none() {
-            self.status = "Could not watch the folder for changes; use Rescan.".into();
+            self.status = "Could not watch the folders for changes; use Preferences > Rescan now.".into();
         }
         self.worker = Some((tx, rx));
-        self.root = Some(path);
+        self.last_scan = Instant::now();
         self.dirty = true;
     }
 
-    pub fn rescan(&self) {
+    pub fn add_mount(&mut self, path: PathBuf) {
+        let s = path.to_string_lossy().to_string();
+        if Some(&path) == self.root.as_ref() || self.cfg.extra_roots.contains(&s) {
+            self.status = "That folder is already connected.".into();
+            return;
+        }
+        self.cfg.extra_roots.push(s);
+        self.save_config();
+        self.restart_scan();
+    }
+
+    pub fn remove_mount(&mut self, path: &str) {
+        self.cfg.extra_roots.retain(|p| p != path);
+        self.save_config();
+        self.restart_scan();
+    }
+
+    pub fn rescan(&mut self) {
+        self.last_scan = Instant::now();
         if let Some((tx, _)) = &self.worker {
             let _ = tx.send(Cmd::Scan);
         }
@@ -501,6 +786,7 @@ impl App {
             if s.done && self.store.reconcile(&s.files) {
                 self.store_dirty = true;
             }
+            self.dirs = s.dirs;
             self.files = Arc::new(s.files);
             self.dirty = true;
         }
@@ -529,9 +815,13 @@ impl App {
         self.files.binary_search_by(|f| f.rel.as_str().cmp(rel.as_str())).ok()
     }
 
+    pub fn index_of(&self, rel: &str) -> Option<usize> {
+        self.files.binary_search_by(|f| f.rel.as_str().cmp(rel)).ok()
+    }
+
     pub fn open_selected(&mut self, ctx: &egui::Context) {
-        let (Some(i), Some(root)) = (self.sel_index(), self.root.clone()) else { return };
-        let path = root.join(&self.files[i].rel);
+        let Some(i) = self.sel_index() else { return };
+        let path = self.files[i].abs.clone();
         match model::open_file(&path, self.cfg.editor) {
             Ok(()) => {
                 self.status = format!("Opened {}", self.files[i].name);
@@ -548,7 +838,7 @@ impl App {
         }
     }
 
-    pub fn browse(&mut self) {
+    pub fn browse(&mut self, add: bool) {
         if self.picker.is_some() {
             return;
         }
@@ -558,7 +848,285 @@ impl App {
             let _ = tx.send(pick_folder());
             ctx.request_repaint();
         });
-        self.picker = Some(rx);
+        self.picker = Some((add, rx));
+    }
+
+    // ---- undo / redo ------------------------------------------------------------------------
+
+    /// Call BEFORE changing tags, categories, colors or files: remembers how things were.
+    pub fn checkpoint(&mut self, label: &str, paths: &[PathBuf]) {
+        self.undo.push(Snap::capture(label, &self.store, paths));
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Record a rename that has just happened, so that undo can reverse it.
+    pub fn note_move(&mut self, from: PathBuf, to: PathBuf) {
+        if let Some(s) = self.undo.last_mut() {
+            s.moves.push((to, from));
+        }
+    }
+
+    pub fn undo(&mut self) {
+        let Some(snap) = self.undo.pop() else { return };
+        let label = snap.label.clone();
+        match snap.apply(&mut self.store) {
+            Ok(inv) => {
+                self.redo.push(inv);
+                self.status = format!("Undid: {label}");
+                self.after_history();
+            }
+            Err(e) => self.status = format!("Could not undo {label}: {e}"),
+        }
+    }
+
+    pub fn redo(&mut self) {
+        let Some(snap) = self.redo.pop() else { return };
+        let label = snap.label.clone();
+        match snap.apply(&mut self.store) {
+            Ok(inv) => {
+                self.undo.push(inv);
+                if self.undo.len() > UNDO_LIMIT {
+                    self.undo.remove(0);
+                }
+                self.status = format!("Redid: {label}");
+                self.after_history();
+            }
+            Err(e) => self.status = format!("Could not redo {label}: {e}"),
+        }
+    }
+
+    fn after_history(&mut self) {
+        self.mark_store_changed();
+        self.flush_store();
+        self.rescan();
+    }
+
+    // ---- file actions -----------------------------------------------------------------------
+
+    fn valid_name(name: &str) -> Result<String, String> {
+        let n = name.trim();
+        if n.is_empty() {
+            return Err("Type a name first.".into());
+        }
+        if n.chars().any(|c| "\\/:*?\"<>|".contains(c)) || n == "." || n == ".." || n.starts_with('.') {
+            return Err("Names cannot contain \\ / : * ? \" < > | or start with a dot.".into());
+        }
+        Ok(n.to_string())
+    }
+
+    pub fn create_file(&mut self, folder: &str, name: &str, category: Option<&str>) -> Result<String, String> {
+        let mut n = Self::valid_name(name)?;
+        if !n.contains('.') {
+            n.push_str(".txt");
+        }
+        let abs = self.mounts.abs_of(folder).join(&n);
+        let rel = self.mounts.rel_of(&abs).ok_or("That folder is not connected.")?;
+        let key = self.mounts.key_of(&abs).unwrap_or_else(|| rel.clone());
+        self.checkpoint(&format!("new file {n}"), &[abs.clone()]);
+        if let Err(e) = model::create_file(&abs) {
+            self.undo.pop();
+            return Err(e.to_string());
+        }
+        if let Some(c) = category {
+            self.store.set_category(&key, Some(c.to_string()));
+            self.mark_store_changed();
+        }
+        self.selected = Some(rel.clone());
+        self.rescan();
+        self.status = format!("Created {n}");
+        Ok(rel)
+    }
+
+    pub fn create_folder(&mut self, parent: &str, name: &str) -> Result<(), String> {
+        let n = Self::valid_name(name)?;
+        let abs = self.mounts.abs_of(parent).join(&n);
+        if abs.exists() {
+            return Err("A folder with that name already exists.".into());
+        }
+        std::fs::create_dir_all(&abs).map_err(|e| e.to_string())?;
+        self.rescan();
+        self.status = format!("Created folder {n}");
+        Ok(())
+    }
+
+    pub fn delete_file(&mut self, rel: &str) {
+        let Some(i) = self.index_of(rel) else { return };
+        let f = self.files[i].clone();
+        self.checkpoint(&format!("delete {}", f.name), &[f.abs.clone()]);
+        match model::recycle(&f.abs) {
+            Ok(()) => {
+                self.store.forget(&f.key);
+                self.mark_store_changed();
+                if self.selected.as_deref() == Some(rel) {
+                    self.selected = None;
+                }
+                self.rescan();
+                self.status = format!("Moved {} to the Recycle Bin", f.name);
+            }
+            Err(e) => {
+                self.undo.pop();
+                self.status = format!("Could not delete {}: {e}", f.name);
+            }
+        }
+    }
+
+    /// Links this app wrote at the top of a file.
+    pub fn block_links(&self, i: usize) -> Vec<String> {
+        model::split_link_block(&self.files[i].head).0
+    }
+
+    pub fn add_link(&mut self, src: usize, dst: usize) {
+        if src == dst {
+            return;
+        }
+        if self.graph.out[src].contains(&dst) {
+            self.status = "Those files are already linked.".into();
+            return;
+        }
+        let (s, d) = (self.files[src].clone(), self.files[dst].clone());
+        let target = model::link_text_for(&d, &self.files);
+        let res = model::read_text(&s.abs).and_then(|(text, enc)| {
+            let mut links = model::split_link_block(&text).0;
+            links.push(target.clone());
+            self.checkpoint(&format!("link {} to {}", s.stem, d.stem), &[s.abs.clone()]);
+            model::write_text(&s.abs, &model::with_link_block(&text, &links), enc)
+        });
+        match res {
+            Ok(()) => {
+                self.rescan();
+                self.status = format!("Linked {} to {}", s.stem, d.stem);
+            }
+            Err(e) => {
+                if self.undo.last().is_some_and(|u| u.files.first().is_some_and(|f| f.0 == s.abs)) {
+                    self.undo.pop();
+                }
+                self.status = format!("Could not write the link into {}: {e}", s.name);
+            }
+        }
+    }
+
+    // ---- moving things around in the cloud view --------------------------------------------
+
+    /// Move a file into a cloud: another folder (folder clouds) or another category (category clouds).
+    /// `target` is the cloud's folder or category path ("" = root / uncategorized).
+    pub fn move_file_to_cloud(&mut self, rel: &str, target: &str) {
+        let Some(i) = self.index_of(rel) else { return };
+        let f = self.files[i].clone();
+        match self.cfg.group_by {
+            GroupBy::Category => {
+                let new = if target.is_empty() { None } else { Some(target.to_string()) };
+                let cur = self.store.meta(&f.key).and_then(|m| m.category.clone());
+                if cur == new {
+                    return;
+                }
+                self.checkpoint(&format!("move {} to {}", f.name, if target.is_empty() { "Uncategorized" } else { target }), &[]);
+                self.store.set_category(&f.key, new);
+                self.mark_store_changed();
+                self.status = format!("Moved {} to {}", f.name, if target.is_empty() { "Uncategorized" } else { target });
+            }
+            GroupBy::Folder => {
+                if f.folder == target {
+                    return;
+                }
+                let to = self.mounts.abs_of(target).join(&f.name);
+                let (Some(new_key), Some(new_rel)) = (self.mounts.key_of(&to), self.mounts.rel_of(&to)) else {
+                    self.status = "That folder is not connected.".into();
+                    return;
+                };
+                self.checkpoint(&format!("move {}", f.name), &[]);
+                match model::move_path(&f.abs, &to) {
+                    Ok(()) => {
+                        self.store.rekey(&f.key, &new_key);
+                        self.key_alias.insert(new_key.clone(), f.key.clone());
+                        self.note_move(f.abs.clone(), to);
+                        self.mark_store_changed();
+                        self.selected = Some(new_rel);
+                        self.rescan();
+                        self.status = format!("Moved {} to {}", f.name, if target.is_empty() { "(root)" } else { target });
+                    }
+                    Err(e) => {
+                        self.undo.pop();
+                        self.status = format!("Could not move {}: {e}", f.name);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Move a whole cloud into another one (`target` = "" for the top level).
+    pub fn move_cloud(&mut self, path: &str, target: &str) {
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        match self.cfg.group_by {
+            GroupBy::Category => {
+                let new = if target.is_empty() { name.clone() } else { format!("{target}/{name}") };
+                if new == path {
+                    return;
+                }
+                self.checkpoint(&format!("move category {name}"), &[]);
+                self.store.rename_category(path, &new);
+                self.mark_store_changed();
+                if self.filters.category.as_deref() == Some(path) {
+                    self.filters.category = None;
+                }
+                self.status = format!("Moved category {name} into {}", if target.is_empty() { "the top level" } else { target });
+            }
+            GroupBy::Folder => {
+                let old_abs = self.mounts.abs_of(path);
+                let new_abs = self.mounts.abs_of(target).join(&name);
+                if new_abs == old_abs {
+                    return;
+                }
+                if new_abs.starts_with(&old_abs) {
+                    self.status = "A folder cannot go inside itself.".into();
+                    return;
+                }
+                let (Some(ok), Some(nk), Some(nr)) = (self.mounts.key_of(&old_abs), self.mounts.key_of(&new_abs), self.mounts.rel_of(&new_abs)) else {
+                    self.status = "That folder is not connected.".into();
+                    return;
+                };
+                self.checkpoint(&format!("move folder {name}"), &[]);
+                match model::move_path(&old_abs, &new_abs) {
+                    Ok(()) => {
+                        for f in self.files.iter().filter(|f| f.rel == path || f.rel.starts_with(&format!("{path}/"))) {
+                            let tail = &f.key[ok.len().min(f.key.len())..];
+                            self.key_alias.insert(format!("{nk}{tail}"), f.key.clone());
+                        }
+                        self.store.rekey(&ok, &nk);
+                        self.store.rekey_folder(path, &nr);
+                        self.note_move(old_abs, new_abs);
+                        self.mark_store_changed();
+                        self.filters.folder = None;
+                        self.rescan();
+                        self.status = format!("Moved folder {name} into {}", if target.is_empty() { "the root" } else { target });
+                    }
+                    Err(e) => {
+                        self.undo.pop();
+                        self.status = format!("Could not move {name}: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remove a link that sits in the top block of a file.
+    pub fn remove_link(&mut self, src: usize, target: &str) {
+        let s = self.files[src].clone();
+        let res = model::read_text(&s.abs).and_then(|(text, enc)| {
+            let mut links = model::split_link_block(&text).0;
+            links.retain(|l| l != target);
+            self.checkpoint(&format!("unlink {} from {}", target, s.stem), &[s.abs.clone()]);
+            model::write_text(&s.abs, &model::with_link_block(&text, &links), enc)
+        });
+        match res {
+            Ok(()) => {
+                self.rescan();
+                self.status = format!("Removed link to {target}");
+            }
+            Err(e) => self.status = format!("Could not edit {}: {e}", s.name),
+        }
     }
 }
 
@@ -586,22 +1154,34 @@ fn pick_folder() -> Option<PathBuf> {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(debug_assertions)]
+        if std::env::var("TXTDECK_SHOT_DIALOG").as_deref() == Ok("interp") && self.dialog.is_none() && !self.shot_dialog_done {
+            self.shot_dialog_done = true;
+            self.dialog = Some(Dialog::Interp);
+        }
         self.poll_worker();
-        if let Some(rx) = &self.picker {
-            if let Ok(res) = rx.try_recv() {
-                self.picker = None;
-                if let Some(p) = res {
-                    self.set_root(p);
-                }
+        let picked = self.picker.as_ref().and_then(|(add, rx)| rx.try_recv().ok().map(|r| (*add, r)));
+        if let Some((add, res)) = picked {
+            self.picker = None;
+            if let Some(p) = res {
+                if add { self.add_mount(p) } else { self.set_root(p, false) }
             }
         }
-        // a dropped folder becomes the root
+        // a dropped folder becomes the main folder, or is connected as an extra one
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if let Some(p) = dropped.into_iter().next() {
             let dir = if p.is_dir() { Some(p) } else { p.parent().map(Path::to_path_buf) };
             if let Some(d) = dir {
-                self.set_root(d);
+                if self.root.is_none() { self.set_root(d, false) } else { self.add_mount(d) }
             }
+        }
+        // periodic rescan (the watcher usually catches everything; this is the safety net)
+        if self.cfg.rescan_mins > 0 && self.root.is_some() {
+            let every = Duration::from_secs(self.cfg.rescan_mins as u64 * 60);
+            if self.last_scan.elapsed() >= every {
+                self.rescan();
+            }
+            ctx.request_repaint_after(every.saturating_sub(self.last_scan.elapsed()).max(Duration::from_secs(1)));
         }
         // after "send to back", return to a normal window the moment the user brings it forward
         if self.sent_back && ctx.input(|i| i.viewport().focused == Some(true)) {
@@ -609,7 +1189,7 @@ impl eframe::App for App {
             self.sent_back = false;
         }
         if self.dirty {
-            self.derived = Arc::new(derive(&self.files, &self.store, &self.cfg, &self.filters));
+            self.derived = Arc::new(derive(&self.files, &self.dirs, &self.graph, &self.mounts, &self.store, &self.cfg, &self.filters, Some(&self.derived)));
             self.dirty = false;
         }
         if self.store_dirty && self.last_save.elapsed() > Duration::from_millis(400) {
@@ -636,6 +1216,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("TxtDeck")
+            .with_icon(egui::IconData { rgba: include_bytes!("../assets/icon64.rgba").to_vec(), width: 64, height: 64 })
             .with_inner_size([1320.0, 840.0])
             .with_min_inner_size([780.0, 520.0]),
         ..Default::default()
