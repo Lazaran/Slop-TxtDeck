@@ -566,11 +566,19 @@ pub enum CloudTarget {
     Space,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum RenameKind {
+    File,
+    Folder,
+    Category,
+}
+
 pub enum Dialog {
     Color { target: ColorTarget, color: Color32, started: bool },
     NewCategory { parent: String, name: String, error: String },
     NewFile { name: String, folder: String, category: Option<String>, error: String },
     NewFolder { name: String, parent: String, error: String },
+    Rename { kind: RenameKind, target: String, name: String, error: String },
     ConfirmDelete { rel: String },
     Interp,
 }
@@ -888,6 +896,13 @@ impl App {
         self.redo.clear();
     }
 
+    /// Record a folder that has just been made, so that undo can remove it.
+    pub fn note_dir(&mut self, dir: PathBuf) {
+        if let Some(s) = self.undo.last_mut() {
+            s.dirs.push((dir, false));
+        }
+    }
+
     /// Record a rename that has just happened, so that undo can reverse it.
     pub fn note_move(&mut self, from: PathBuf, to: PathBuf) {
         if let Some(s) = self.undo.last_mut() {
@@ -895,8 +910,27 @@ impl App {
         }
     }
 
+    /// Tell the cloud which files are about to change place, so that it flies them there like a drag would.
+    fn alias_moves(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        for (from, to) in moves {
+            for f in self.files.iter() {
+                let new_abs = if f.abs == *from {
+                    to.clone()
+                } else if let Ok(rest) = f.abs.strip_prefix(from) {
+                    to.join(rest)
+                } else {
+                    continue;
+                };
+                if let Some(nk) = self.mounts.key_of(&new_abs) {
+                    self.key_alias.insert(nk, f.key.clone());
+                }
+            }
+        }
+    }
+
     pub fn undo(&mut self) {
         let Some(snap) = self.undo.pop() else { return };
+        self.alias_moves(&snap.moves.clone());
         let label = snap.label.clone();
         match snap.apply(&mut self.store) {
             Ok(inv) => {
@@ -910,6 +944,7 @@ impl App {
 
     pub fn redo(&mut self) {
         let Some(snap) = self.redo.pop() else { return };
+        self.alias_moves(&snap.moves.clone());
         let label = snap.label.clone();
         match snap.apply(&mut self.store) {
             Ok(inv) => {
@@ -972,9 +1007,202 @@ impl App {
         if abs.exists() {
             return Err("A folder with that name already exists.".into());
         }
-        std::fs::create_dir_all(&abs).map_err(|e| e.to_string())?;
+        self.checkpoint(&format!("new folder {n}"), &[]);
+        if let Err(e) = std::fs::create_dir_all(&abs) {
+            self.undo.pop();
+            return Err(e.to_string());
+        }
+        self.note_dir(abs.clone());
         self.rescan();
         self.status = format!("Created folder {n}");
+        Ok(())
+    }
+
+    // ---- renaming ---------------------------------------------------------------------------
+
+    /// The files that would need link text changed, as (path before the change, path after, new text, encoding).
+    fn link_edits(&self, rewrite: &mut dyn FnMut(&FileRec, &str) -> Option<String>, only: Option<&[usize]>, moved: &dyn Fn(&Path) -> PathBuf) -> Vec<(PathBuf, PathBuf, String, model::Enc)> {
+        let mut out = Vec::new();
+        let all: Vec<usize> = match only {
+            Some(v) => v.to_vec(),
+            None => (0..self.files.len()).collect(),
+        };
+        for j in all {
+            let f = &self.files[j];
+            if f.links.is_empty() {
+                continue;
+            }
+            let Ok((text, enc)) = model::read_text(&f.abs) else { continue };
+            if let Some(new) = model::rewrite_links(&text, &mut |t| rewrite(f, t)) {
+                out.push((f.abs.clone(), moved(&f.abs), new, enc));
+            }
+        }
+        out
+    }
+
+    fn write_edits(&mut self, edits: Vec<(PathBuf, PathBuf, String, model::Enc)>) -> usize {
+        let mut failed = 0;
+        for (_, now, text, enc) in edits {
+            if model::write_text(&now, &text, enc).is_err() {
+                failed += 1;
+            }
+        }
+        failed
+    }
+
+    fn same_name_ignoring_case(a: &Path, b: &Path) -> bool {
+        a != b && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+
+    /// Rename a file (its extension stays unless you type it). Links in other files that point to it follow.
+    pub fn rename_file(&mut self, rel: &str, new_name: &str) -> Result<(), String> {
+        let i = self.index_of(rel).ok_or("That file is gone.")?;
+        let f = self.files[i].clone();
+        let mut n = Self::valid_name(new_name)?;
+        if !n.to_lowercase().ends_with(&f.ext.to_lowercase()) || f.ext.is_empty() {
+            n.push_str(&f.ext);
+        }
+        if n == f.name {
+            return Ok(());
+        }
+        let new_abs = f.abs.with_file_name(&n);
+        if new_abs.exists() && !Self::same_name_ignoring_case(&f.abs, &new_abs) {
+            return Err(format!("“{n}” already exists in that folder."));
+        }
+        let new_rel = if f.folder.is_empty() { n.clone() } else { format!("{}/{}", f.folder, n) };
+        let new_key = self.mounts.key_of(&new_abs).unwrap_or_else(|| new_rel.clone());
+        let new_ext = model::ext_of(&n);
+        let old_no = f.rel[..f.rel.len() - f.ext.len()].to_string();
+        let new_no = new_rel[..new_rel.len() - new_ext.len()].to_string();
+        let new_stem = n[..n.len() - new_ext.len()].to_string();
+        let linkers: Vec<usize> = self.graph.inn[i].clone();
+        let (old_name, old_stem) = (f.name.clone(), f.stem.clone());
+        let edits = self.link_edits(
+            &mut |_, t| {
+                let k = model::norm_link(t);
+                if k == model::norm_link(&old_no) {
+                    Some(new_no.clone())
+                } else if k == model::norm_link(&old_name) {
+                    Some(n.clone())
+                } else if k == model::norm_link(&old_stem) {
+                    Some(new_stem.clone())
+                } else {
+                    None
+                }
+            },
+            Some(&linkers),
+            &|p| p.to_path_buf(),
+        );
+        let paths: Vec<PathBuf> = edits.iter().map(|e| e.0.clone()).collect();
+        self.checkpoint(&format!("rename {} to {}", f.name, n), &paths);
+        if let Err(e) = std::fs::rename(&f.abs, &new_abs) {
+            self.undo.pop();
+            return Err(e.to_string());
+        }
+        self.store.rekey(&f.key, &new_key);
+        self.key_alias.insert(new_key, f.key.clone());
+        self.note_move(f.abs.clone(), new_abs);
+        let failed = self.write_edits(edits);
+        self.mark_store_changed();
+        self.selected = Some(new_rel);
+        self.rescan();
+        self.status = if failed == 0 { format!("Renamed {} to {}", f.name, n) } else { format!("Renamed {}, but {failed} link(s) could not be updated", f.name) };
+        Ok(())
+    }
+
+    /// Rename a folder on disk. Links written with the folder's path in other files follow.
+    pub fn rename_folder(&mut self, path: &str, new_name: &str) -> Result<(), String> {
+        if self.mounts.is_base(path) {
+            return Err("This is a connected folder: rename it in Explorer, then connect it again.".into());
+        }
+        let n = Self::valid_name(new_name)?;
+        let old_name = path.rsplit('/').next().unwrap_or(path).to_string();
+        if n == old_name {
+            return Ok(());
+        }
+        let parent = path.rsplit_once('/').map(|x| x.0).unwrap_or("");
+        let new_path = if parent.is_empty() { n.clone() } else { format!("{parent}/{n}") };
+        let old_abs = self.mounts.abs_of(path);
+        let new_abs = old_abs.with_file_name(&n);
+        if new_abs.exists() && !Self::same_name_ignoring_case(&old_abs, &new_abs) {
+            return Err(format!("“{n}” already exists there."));
+        }
+        let (Some(ok), Some(nk)) = (self.mounts.key_of(&old_abs), self.mounts.key_of(&new_abs)) else {
+            return Err("That folder is not connected.".into());
+        };
+        let old_l = path.to_lowercase();
+        let (oa, na) = (old_abs.clone(), new_abs.clone());
+        let moved = move |p: &Path| match p.strip_prefix(&oa) {
+            Ok(rest) => na.join(rest),
+            Err(_) => p.to_path_buf(),
+        };
+        let np = new_path.clone();
+        let edits = self.link_edits(
+            &mut |_, t| {
+                let tt = t.replace('\\', "/");
+                let head = tt.get(..path.len())?;
+                (head.to_lowercase() == old_l && (tt.len() == path.len() || tt[path.len()..].starts_with('/'))).then(|| format!("{np}{}", &tt[path.len()..]))
+            },
+            None,
+            &moved,
+        );
+        let paths: Vec<PathBuf> = edits.iter().map(|e| e.0.clone()).collect();
+        self.checkpoint(&format!("rename folder {old_name} to {n}"), &paths);
+        for f in self.files.iter().filter(|f| f.rel == path || f.rel.starts_with(&format!("{path}/"))) {
+            let tail = &f.key[ok.len().min(f.key.len())..];
+            self.key_alias.insert(format!("{nk}{tail}"), f.key.clone());
+        }
+        if let Err(e) = std::fs::rename(&old_abs, &new_abs) {
+            self.undo.pop();
+            return Err(e.to_string());
+        }
+        self.store.rekey(&ok, &nk);
+        self.store.rekey_folder(path, &new_path);
+        self.note_move(old_abs, new_abs);
+        let failed = self.write_edits(edits);
+        self.mark_store_changed();
+        let remap = |s: &String| -> Option<String> {
+            if s == path {
+                Some(new_path.clone())
+            } else {
+                s.strip_prefix(&format!("{path}/")).map(|r| format!("{new_path}/{r}"))
+            }
+        };
+        self.filters.folder = self.filters.folder.as_ref().and_then(remap);
+        self.sel_folder = self.sel_folder.as_ref().map(|s| remap(s).unwrap_or_else(|| s.clone()));
+        self.selected = self.selected.as_ref().map(|s| remap(s).unwrap_or_else(|| s.clone()));
+        self.rescan();
+        self.status = if failed == 0 { format!("Renamed folder {old_name} to {n}") } else { format!("Renamed folder {old_name}, but {failed} link(s) could not be updated") };
+        Ok(())
+    }
+
+    /// Rename a category (its sub-categories, files and color follow).
+    pub fn rename_category_to(&mut self, path: &str, new_name: &str) -> Result<(), String> {
+        let n = new_name.trim().replace('/', "-");
+        if n.is_empty() {
+            return Err("Type a name first.".into());
+        }
+        let old_name = path.rsplit('/').next().unwrap_or(path).to_string();
+        if n == old_name {
+            return Ok(());
+        }
+        let parent = path.rsplit_once('/').map(|x| x.0).unwrap_or("");
+        let new_path = if parent.is_empty() { n.clone() } else { format!("{parent}/{n}") };
+        if self.store.category_paths().iter().any(|c| c.eq_ignore_ascii_case(&new_path)) {
+            return Err(format!("A category called “{n}” already exists there."));
+        }
+        self.checkpoint(&format!("rename category {old_name} to {n}"), &[]);
+        self.store.rename_category(path, &new_path);
+        self.mark_store_changed();
+        let remap = |s: &String| -> Option<String> {
+            if s == path {
+                Some(new_path.clone())
+            } else {
+                s.strip_prefix(&format!("{path}/")).map(|r| format!("{new_path}/{r}"))
+            }
+        };
+        self.filters.category = self.filters.category.as_ref().map(|c| remap(c).unwrap_or_else(|| c.clone()));
+        self.status = format!("Renamed category {old_name} to {n}");
         Ok(())
     }
 

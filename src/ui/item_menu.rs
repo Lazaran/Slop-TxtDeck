@@ -39,6 +39,10 @@ pub fn item_menu(app: &mut App, ui: &mut Ui, th: &Theme, rel: &str) {
         ui.ctx().copy_text(f.abs.to_string_lossy().to_string());
         ui.close();
     }
+    if ui.button("Rename…").clicked() {
+        app.dialog = Some(Dialog::Rename { kind: crate::RenameKind::File, target: rel.to_string(), name: f.stem.clone(), error: String::new() });
+        ui.close();
+    }
     ui.separator();
 
     // ---- category

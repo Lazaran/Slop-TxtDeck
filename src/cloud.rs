@@ -471,7 +471,7 @@ impl Projector {
 
 /// Fade with depth: 1.0 at the front, ~0.4 at the back.
 pub fn depth_fade(z: f32, extent: f32) -> f32 {
-    (0.72 + 0.28 * z / extent).clamp(0.38, 1.0)
+    { let _ = (z, extent); 1.0 }
 }
 
 #[cfg(test)]

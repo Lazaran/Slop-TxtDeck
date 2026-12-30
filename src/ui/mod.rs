@@ -529,6 +529,11 @@ pub fn folder_menu(app: &mut App, ui: &mut Ui, path: &str) {
         app.dialog = Some(Dialog::NewFolder { name: String::new(), parent: path.to_string(), error: String::new() });
         ui.close();
     }
+    if !app.mounts.is_base(path) && ui.button("Rename…").clicked() {
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        app.dialog = Some(Dialog::Rename { kind: crate::RenameKind::Folder, target: path.to_string(), name, error: String::new() });
+        ui.close();
+    }
 }
 
 /// Right-click menu of a file (list, cloud).
@@ -844,7 +849,6 @@ fn detail(app: &mut App, ui: &mut Ui, th: &Theme) {
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         caption(ui, th, "SELECTED");
         ui.label(RichText::new(&f.name).size(21.0).strong());
-        ui.label(RichText::new(f.abs.to_string_lossy().replace('/', "\\")).monospace().size(11.5).color(th.muted));
         ui.add_space(4.0);
         let label = match app.cfg.editor {
             Editor::Notepad => "Open in Notepad",
@@ -857,7 +861,6 @@ fn detail(app: &mut App, ui: &mut Ui, th: &Theme) {
             let ctx = ui.ctx().clone();
             app.open_selected(&ctx);
         }
-        ui.label(RichText::new("Enter also opens the selected file").size(12.0).color(th.muted));
 
         // category (and sub-category)
         caption(ui, th, "CATEGORY");
@@ -912,7 +915,6 @@ fn detail(app: &mut App, ui: &mut Ui, th: &Theme) {
         if mine.is_empty() {
             ui.label(RichText::new("No tags yet.").size(12.5).color(th.muted));
         } else {
-            ui.label(RichText::new("Click a tag to light up every file that has it.").size(12.0).color(th.muted));
         }
         let r = ui.add(egui::TextEdit::singleline(&mut app.new_tag).desired_width(f32::INFINITY).hint_text("Add tag… (Enter)"));
         let mut add: Option<String> = None;

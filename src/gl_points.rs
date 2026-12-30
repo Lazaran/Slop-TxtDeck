@@ -125,7 +125,7 @@ vec3 hsv(float h, float s, float v) {
     return v * mix(vec3(1.0), k, s);
 }
 
-// one tag: a soft rainbow band across the ball at the tag's own angle, drifting back and forth
+// one tag: a soft band in the tag's color across the ball at the tag's own angle, drifting back and forth
 vec3 shimmer(vec3 col, vec3 tag, float t, float n, vec2 uv, float z) {
     float phase = v_misc.y;
     float ang = u_time * 0.55 + phase + t * 6.2831853 / max(n, 1.0) + t * 0.9;
@@ -134,9 +134,8 @@ vec3 shimmer(vec3 col, vec3 tag, float t, float n, vec2 uv, float z) {
     float c = 0.8 * sin(u_time * 0.9 + phase * 1.3 + t * 2.1);
     float d = (s - c) / 0.46;
     float band = exp(-d * d);
-    float hue = fract(s * 0.5 + u_time * 0.12 + t * 0.23 + phase * 0.1);
-    vec3 rainbow = hsv(hue, 0.75, 1.0);
-    vec3 bandcol = mix(tag, rainbow, 0.7);
+    // only the tag's own color, a touch lighter at the heart of the band
+    vec3 bandcol = mix(tag, vec3(1.0), 0.16 * band);
     return mix(col, bandcol, band * 0.85 * (0.5 + 0.5 * z));
 }
 

@@ -154,7 +154,7 @@ fn is_hidden(name: &str) -> bool {
     name.starts_with('.')
 }
 
-fn ext_of(name: &str) -> String {
+pub fn ext_of(name: &str) -> String {
     match name.rfind('.') {
         Some(i) if i > 0 && i + 1 < name.len() => name[i..].to_string(),
         _ => String::new(),
@@ -302,6 +302,44 @@ pub fn parse_links(text: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Rewrite the targets of `[[target]]`, `[[target|alias]]` and `[[target#heading]]` links.
+/// `f` gets each target and returns its replacement (or None to leave it). None back when nothing changed.
+pub fn rewrite_links(text: &str, f: &mut dyn FnMut(&str) -> Option<String>) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut rest = text;
+    let mut changed = false;
+    while let Some(start) = rest.find("[[") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("]]") else { break };
+        let inner = &after[..end];
+        if !inner.contains('\n') && !inner.contains('[') && !inner.contains(']') && inner.len() < 200 {
+            let cut = inner.find(['|', '#']).unwrap_or(inner.len());
+            let (target, suffix) = inner.split_at(cut);
+            let trimmed = target.trim();
+            out.push_str(&rest[..start + 2]);
+            match (!trimmed.is_empty()).then(|| f(trimmed)).flatten() {
+                Some(new) => {
+                    let lead = &target[..target.len() - target.trim_start().len()];
+                    let trail = &target[target.trim_end().len()..];
+                    out.push_str(lead);
+                    out.push_str(&new);
+                    out.push_str(trail);
+                    changed = true;
+                }
+                None => out.push_str(target),
+            }
+            out.push_str(suffix);
+            out.push_str("]]");
+            rest = &after[end + 2..];
+        } else {
+            out.push_str(&rest[..start + 2]);
+            rest = &rest[start + 2..];
+        }
+    }
+    out.push_str(rest);
+    changed.then_some(out)
 }
 
 pub fn norm_link(s: &str) -> String {
@@ -844,6 +882,8 @@ pub struct Snap {
     pub files: Vec<(PathBuf, Option<Vec<u8>>)>,
     /// Renames to perform when this snapshot is applied: (from, to).
     pub moves: Vec<(PathBuf, PathBuf)>,
+    /// Folders to make (`true`) or remove if empty (`false`) when this snapshot is applied.
+    pub dirs: Vec<(PathBuf, bool)>,
 }
 
 impl Snap {
@@ -858,7 +898,7 @@ impl Snap {
                 (p.clone(), bytes)
             })
             .collect();
-        Snap { label: label.to_string(), store: store.clone(), files, moves: Vec::new() }
+        Snap { label: label.to_string(), store: store.clone(), files, moves: Vec::new(), dirs: Vec::new() }
     }
 
     /// Put things back as this snapshot says; returns the snapshot that undoes that again.
@@ -869,6 +909,15 @@ impl Snap {
             inverse_moves.push((to.clone(), from.clone()));
         }
         inverse_moves.reverse();
+        let mut inverse_dirs = Vec::new();
+        for (dir, make) in &self.dirs {
+            if *make {
+                fs::create_dir_all(dir)?;
+            } else {
+                let _ = fs::remove_dir(dir);
+            }
+            inverse_dirs.push((dir.clone(), !*make));
+        }
         let mut inverse_files = Vec::new();
         for (path, state) in &self.files {
             let now = fs::read(path).ok();
@@ -885,7 +934,7 @@ impl Snap {
                 }
             }
         }
-        let inverse = Snap { label: self.label.clone(), store: store.clone(), files: inverse_files, moves: inverse_moves };
+        let inverse = Snap { label: self.label.clone(), store: store.clone(), files: inverse_files, moves: inverse_moves, dirs: inverse_dirs };
         *store = self.store;
         Ok(inverse)
     }
@@ -961,6 +1010,14 @@ mod tests {
         });
         fill(&mut r, text);
         Arc::new(r)
+    }
+
+    #[test]
+    fn rewrites_link_targets_and_keeps_the_rest() {
+        let t = "[[Old]] and [[ Old |shown]] and [[old#Top]] and [[Other]] and [[a\nb]]";
+        let r = rewrite_links(t, &mut |x| (x.eq_ignore_ascii_case("old")).then(|| "New name".to_string())).unwrap();
+        assert_eq!(r, "[[New name]] and [[ New name |shown]] and [[New name#Top]] and [[Other]] and [[a\nb]]");
+        assert!(rewrite_links("[[Other]]", &mut |_| None).is_none());
     }
 
     #[test]
@@ -1129,6 +1186,23 @@ mod tests {
         assert_eq!(s.meta("a.txt").unwrap().category.as_deref(), Some("Job/Work/Reports"));
         assert_eq!(s.color("cat:Job/Work/Reports"), Some(1));
         assert!(!s.category_paths().contains(&"Work".to_string()));
+    }
+
+    #[test]
+    fn undo_removes_and_redo_recreates_a_new_folder() {
+        let dir = std::env::temp_dir().join(format!("txtdeck-undo-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let made = dir.join("Fresh");
+        fs::create_dir_all(&made).unwrap();
+        let mut store = Store::default();
+        let mut snap = Snap::capture("new folder", &store, &[]);
+        snap.dirs.push((made.clone(), false));
+        let redo = snap.apply(&mut store).unwrap();
+        assert!(!made.exists());
+        let _ = redo.apply(&mut store).unwrap();
+        assert!(made.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

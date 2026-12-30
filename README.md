@@ -22,7 +22,7 @@ Push to GitHub and run the **build** workflow (`.github/workflows/build.yml`), o
   *Folders / Categories* switches live; every point glides to its new place and links stay drawn.
 - Placement inside a cloud (Preferences > Cloud file placement): linked files cluster, newest in the
   middle, or an even spiral.
-- Point color = category (or a color you picked); each tag adds a drifting rainbow band across the point at its own angle,
+- Point color = category (or a color you picked); each tag adds a drifting band across the point at its own angle, in that tag's own color only,
   drawn by a small GPU shader (with a painted fallback if the driver can't run it).
 - **Right-click** a point, link, cloud or empty space: open, delete (Recycle Bin), new file/folder/category,
   change point / link / category / tag / cloud colors.
@@ -46,10 +46,20 @@ Accent color is Malachite `#0BDA51`. The app icon is `assets/icon.ico` (embedded
 and `assets/icon64.rgba` (the window/taskbar icon while running).
 
 ## Right-click menu
-One menu for a file in Cloud, Cards and List: open, category, tags (tick any existing tag or add one), links
+One menu for a file in Cloud, Cards and List: open, rename, category, tags (tick any existing tag or add one), links
 (add, remove, see counts), colors, delete. The List view also has a Links column and keeps parent folders pinned
 at the top while you scroll.
 
 ## Motion
 Everything that changes glides along your Animation curve: the cloud regrouping, dimming and lighting, colors,
 card and row highlights, folder open/close in the List, tabs fading in, the theme switch and the view reset.
+
+## Rename and undo
+Right-click a file or folder (sidebar, List, Cloud) and choose **Rename…**; cloud groups in category mode rename the
+category. Renaming a file rewrites `[[links]]` to it in other files; renaming a folder rewrites links that use the
+folder's path. Edit > Undo / Redo (Ctrl+Z / Ctrl+Y) covers every change made in the app: tags, categories, colors,
+links, renames, moves, new files and folders, and deletes (the file's text is put back; the Recycle Bin keeps its own
+copy). Undoing or redoing a move flies the points to their places in the Cloud, like a drag does.
+
+## Notes for builders
+`vendor/egui_dock` is egui_dock 0.23 with one change: the 2 px strip it draws under the active tab is removed.

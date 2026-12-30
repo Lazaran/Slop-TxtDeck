@@ -1,7 +1,7 @@
 //! Small modal windows: new file, new folder, confirm delete.
 
 use super::Theme;
-use crate::{App, Dialog};
+use crate::{App, Dialog, RenameKind};
 use eframe::egui::{self, Align2, Key, RichText};
 
 pub fn draw(app: &mut App, ctx: &egui::Context, th: &Theme) {
@@ -92,6 +92,57 @@ pub fn draw(app: &mut App, ctx: &egui::Context, th: &Theme) {
             });
             if open && !done {
                 keep = Some(Dialog::NewFolder { name, parent, error });
+            }
+        }
+        Dialog::Rename { kind, target, mut name, mut error } => {
+            let mut done = false;
+            let mut open = true;
+            let title = match kind {
+                RenameKind::File => "Rename file",
+                RenameKind::Folder => "Rename folder",
+                RenameKind::Category => "Rename category",
+            };
+            egui::Window::new(title).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label("New name");
+                let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY));
+                if !r.has_focus() && !ui.memory(|m| m.data.get_temp::<bool>(egui::Id::new("rename_focused")).unwrap_or(false)) {
+                    r.request_focus();
+                    ui.memory_mut(|m| m.data.insert_temp(egui::Id::new("rename_focused"), true));
+                }
+                match kind {
+                    RenameKind::File => ui.label(RichText::new("The extension is kept. Links to this file in other files are updated.").size(12.0).color(th.muted)),
+                    RenameKind::Folder => ui.label(RichText::new("Links written with this folder's path are updated.").size(12.0).color(th.muted)),
+                    RenameKind::Category => ui.label(RichText::new("Files and sub-categories follow.").size(12.0).color(th.muted)),
+                };
+                if !error.is_empty() {
+                    ui.label(RichText::new(&error).color(th.danger));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let go = ui.add(egui::Button::new(RichText::new("Rename").color(th.on_accent)).fill(th.accent)).clicked()
+                        || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                    if go {
+                        let res = match kind {
+                            RenameKind::File => app.rename_file(&target, &name),
+                            RenameKind::Folder => app.rename_folder(&target, &name),
+                            RenameKind::Category => app.rename_category_to(&target, &name),
+                        };
+                        match res {
+                            Ok(()) => done = true,
+                            Err(e) => error = e,
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = true;
+                    }
+                });
+            });
+            if !open || done {
+                ctx.memory_mut(|m| m.data.remove::<bool>(egui::Id::new("rename_focused")));
+            }
+            if open && !done {
+                keep = Some(Dialog::Rename { kind, target, name, error });
             }
         }
         Dialog::ConfirmDelete { rel } => {

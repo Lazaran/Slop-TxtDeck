@@ -749,6 +749,11 @@ fn cloud_menu(app: &mut App, ui: &mut Ui, th: &Theme) {
                         app.dialog = Some(Dialog::NewFolder { name: String::new(), parent: grp.path.clone(), error: String::new() });
                         ui.close();
                     }
+                    if !app.mounts.is_base(&grp.path) && ui.button("Rename…").clicked() {
+                        let name = grp.path.rsplit('/').next().unwrap_or(&grp.path).to_string();
+                        app.dialog = Some(Dialog::Rename { kind: crate::RenameKind::Folder, target: grp.path.clone(), name, error: String::new() });
+                        ui.close();
+                    }
                     if ui.button("Change cloud color…").clicked() {
                         open_color(app, th, ColorTarget::Folder(grp.path.clone()));
                         ui.close();
@@ -770,6 +775,11 @@ fn cloud_menu(app: &mut App, ui: &mut Ui, th: &Theme) {
                     if let Some(c) = &cat {
                         if ui.button("New sub-category…").clicked() {
                             app.dialog = Some(Dialog::NewCategory { parent: c.clone(), name: String::new(), error: String::new() });
+                            ui.close();
+                        }
+                        if ui.button("Rename…").clicked() {
+                            let name = c.rsplit('/').next().unwrap_or(c).to_string();
+                            app.dialog = Some(Dialog::Rename { kind: crate::RenameKind::Category, target: c.clone(), name, error: String::new() });
                             ui.close();
                         }
                         if ui.button("Change category color…").clicked() {

@@ -391,6 +391,21 @@ fn show_window(app: &mut App, w: &mut Win, ctx: &egui::Context, th: &Theme, clos
     }
     let id = ViewportId::from_hash_of(("txtdeck-win", w.id));
     let wid = w.id;
+    // A new OS window is not ready for its first frame (Windows finishes creating it afterwards), and
+    // nothing else would ask for another one while the app sits idle: keep repainting for a moment.
+    let warm = ctx.data_mut(|d| {
+        let n: &mut u32 = d.get_temp_mut_or_insert_with(egui::Id::new(("win-warm", wid)), || 0);
+        *n += 1;
+        *n
+    });
+    if warm < 40 {
+        ctx.request_repaint_of(id);
+        ctx.request_repaint();
+        if warm == 2 || warm == 10 {
+            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Visible(true));
+        }
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(500));
     ctx.show_viewport_immediate(id, b, |ui, _class| {
         let (close, outer, inner) = ui.ctx().input(|i| {
             let v = i.viewport();
