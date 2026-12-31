@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod anim;
+mod theme;
 mod cloud;
 mod gl_points;
 mod model;
@@ -83,6 +84,12 @@ pub struct Config {
     pub after_open: AfterOpen,
     pub editor: Editor,
     pub dark: bool,
+    /// The active style (None = the built-in Classic dark or light, following `dark`).
+    pub theme: Option<theme::ThemeDef>,
+    /// Themes saved by the user.
+    pub user_themes: Vec<theme::ThemeDef>,
+    /// The theme the "Reset" button returns to (set with "Save current style as default theme").
+    pub default_theme: Option<theme::ThemeDef>,
     pub view: View,
     pub group_by: GroupBy,
     pub sort_key: SortKey,
@@ -91,6 +98,12 @@ pub struct Config {
     pub point_scale: f32,
     /// Seconds the pointer must rest on something in the cloud before its info appears.
     pub hover_delay: f32,
+}
+
+impl Config {
+    pub fn active_theme(&self) -> theme::ThemeDef {
+        self.theme.clone().unwrap_or_else(|| if self.dark { theme::ThemeDef::classic() } else { theme::ThemeDef::classic_light() })
+    }
 }
 
 impl Default for Config {
@@ -111,6 +124,9 @@ impl Default for Config {
             after_open: AfterOpen::Stay,
             editor: Editor::System,
             dark: true,
+            theme: None,
+            user_themes: Vec::new(),
+            default_theme: None,
             view: View::Cards,
             group_by: GroupBy::Folder,
             sort_key: SortKey::Modified,
@@ -122,6 +138,11 @@ impl Default for Config {
 }
 
 /// Settings live next to the exe when that folder is writable (portable), else in the user's profile.
+pub fn themes_dir() -> PathBuf {
+    let d = config_path().parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(".")).join("themes");
+    d
+}
+
 fn config_path() -> PathBuf {
     if let Ok(p) = std::env::var("TXTDECK_CONFIG") {
         return PathBuf::from(p);
@@ -586,6 +607,10 @@ pub enum Dialog {
     NewFile { name: String, folder: String, category: Option<String>, error: String },
     NewFolder { name: String, parent: String, error: String },
     Rename { kind: RenameKind, target: String, name: String, error: String },
+    /// Deleting a tag or category: the name must be typed first.
+    /// The theme manager window.
+    Themes { msg: String, import_path: String },
+    TypeToDelete { kind: RenameKind, target: String, typed: String },
     ConfirmDelete { rel: String },
     Interp,
 }
@@ -628,7 +653,7 @@ pub struct App {
     /// where a dragged file was let go: (old key, spot in the scene, time)
     pub drop_from: Option<(String, cloud::V3, f64)>,
     pub zoom_goal: f32,
-    pub theme_anim: Option<(bool, f64)>,
+    pub theme_anim: Option<(ui::Theme, f64)>,
     pub cam_anim: Option<(cloud::Camera, cloud::Camera, f64)>,
     pub list_anim: Option<ui::ListAnim>,
     pub gl_points: Arc<gl_points::Shared>,
@@ -656,6 +681,8 @@ pub struct App {
     pub redo: Vec<Snap>,
     pub dialog: Option<Dialog>,
     pub list_collapsed: HashSet<String>,
+    /// List view sort: column (0 name, 1 category, 2 tags, 3 links, 4 created) and direction.
+    pub list_sort: (u8, bool),
     pub cloud_menu: Option<CloudTarget>,
     pub cloud_drag: Option<DragKind>,
     pub press_hit: Option<DragKind>,
@@ -673,7 +700,7 @@ impl App {
         let cfg_path = config_path();
         let cfg: Config = std::fs::read(&cfg_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         ui::setup_fonts(&cc.egui_ctx);
-        ui::apply_theme(&cc.egui_ctx, cfg.dark);
+        ui::apply_theme(&cc.egui_ctx, &cfg.active_theme());
         let args: Vec<String> = std::env::args().skip(1).collect();
         let arg_root = args.first().map(PathBuf::from).filter(|p| p.is_dir());
         let start = arg_root.clone().or_else(|| cfg.root.as_ref().map(PathBuf::from).filter(|p| p.is_dir()));
@@ -736,6 +763,7 @@ impl App {
             redo: Vec::new(),
             dialog: None,
             list_collapsed: HashSet::new(),
+            list_sort: (0, true),
             cloud_menu: None,
             cloud_drag: None,
             press_hit: None,
@@ -753,6 +781,15 @@ impl App {
         app.windows = ui::windows_from_cfg(&app.cfg.windows.clone(), &main);
         app.next_win = app.windows.iter().map(|w| w.id).max().unwrap_or(0);
         app
+    }
+
+    /// Switch to another style with the glide between old and new.
+    pub fn set_theme(&mut self, ctx: &egui::Context, def: theme::ThemeDef) {
+        let from = ui::theme_of(&self.cfg.active_theme());
+        self.cfg.dark = def.dark;
+        self.cfg.theme = Some(def);
+        self.theme_anim = Some((from, ctx.input(|i| i.time)));
+        self.save_config();
     }
 
     pub fn save_config(&self) {
@@ -1323,9 +1360,15 @@ impl App {
     /// Move a file into a cloud: another folder (folder clouds) or another category (category clouds).
     /// `target` is the cloud's folder or category path ("" = root / uncategorized).
     pub fn move_file_to_cloud(&mut self, rel: &str, target: &str) {
+        let mode = self.cfg.group_by;
+        self.move_file_as(rel, target, mode)
+    }
+
+    /// Same, but the kind of move is given: the List view always moves real files between real folders.
+    pub fn move_file_as(&mut self, rel: &str, target: &str, mode: GroupBy) {
         let Some(i) = self.index_of(rel) else { return };
         let f = self.files[i].clone();
-        match self.cfg.group_by {
+        match mode {
             GroupBy::Category => {
                 let new = if target.is_empty() { None } else { Some(target.to_string()) };
                 let cur = self.store.meta(&f.key).and_then(|m| m.category.clone());
@@ -1368,8 +1411,13 @@ impl App {
 
     /// Move a whole cloud into another one (`target` = "" for the top level).
     pub fn move_cloud(&mut self, path: &str, target: &str) {
+        let mode = self.cfg.group_by;
+        self.move_cloud_as(path, target, mode)
+    }
+
+    pub fn move_cloud_as(&mut self, path: &str, target: &str, mode: GroupBy) {
         let name = path.rsplit('/').next().unwrap_or(path).to_string();
-        match self.cfg.group_by {
+        match mode {
             GroupBy::Category => {
                 let new = if target.is_empty() { name.clone() } else { format!("{target}/{name}") };
                 if new == path {
@@ -1475,6 +1523,20 @@ impl eframe::App for App {
             self.shot_dialog_done = true;
             self.dialog = Some(Dialog::Interp);
         }
+        #[cfg(debug_assertions)]
+        if !self.shot_dialog_done && self.dialog.is_none() {
+            match std::env::var("TXTDECK_SHOT_DIALOG").as_deref() {
+                Ok("themes") => {
+                    self.shot_dialog_done = true;
+                    self.dialog = Some(Dialog::Themes { msg: String::new(), import_path: String::new() });
+                }
+                Ok("deltag") => {
+                    self.shot_dialog_done = true;
+                    self.dialog = Some(Dialog::TypeToDelete { kind: RenameKind::Tag, target: "rust".into(), typed: "rus".into() });
+                }
+                _ => {}
+            }
+        }
         self.poll_worker();
         let picked = self.picker.as_ref().and_then(|(add, rx)| rx.try_recv().ok().map(|r| (*add, r)));
         if let Some((add, res)) = picked {
@@ -1523,7 +1585,7 @@ impl eframe::App for App {
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let c = ui::theme(self.cfg.dark).bg;
+        let c = ui::theme_of(&self.cfg.active_theme()).bg;
         [c.r() as f32 / 255.0, c.g() as f32 / 255.0, c.b() as f32 / 255.0, 1.0]
     }
 }

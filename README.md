@@ -77,3 +77,12 @@ beside the .exe when that folder is writable). Send that file along with a descr
 - **Tabs:** compact rounded rectangles, no close or collapse buttons; right-click a tab to close it. Margins around panes are much tighter.
 - **Tags & categories manager** (Window menu, or "Open manager" in a Category/Tags submenu; hidden by default): recolor, rename (an existing name merges), delete. Deleting a category makes its files Uncategorized and moves its sub-categories up one level. All of it is undoable.
 - **Tag menu:** right-click a tag on a card, list row, in Details or in the filter bar for Rename…, Change color…, Delete tag, Open manager.
+
+## Round 7
+
+- **Cloud points** grow gently with zoom (square root of the zoom), so zooming out is less crowded and zooming in is easier to see. The base size is still Preferences > Cloud points.
+- **List view sorting:** click any column title (Name, Category, Tags, Links, Created); click again to reverse. An arrow shows the direction.
+- **List drag-move fixed:** in the List view, moving a file or folder now always moves the real file/folder on disk, whatever "Clouds by" is set to. (Before, it re-categorized when Cloud grouping was Categories.)
+- **Star dust** drifts through the cloud space (amount set per theme).
+- **Themes:** Preferences > Theme lists Classic, Classic Light, Neon Retro and your own; "Theme manager…" edits every color and the cloud look (glow, shimmer strength/speed, sphere opacity, star dust, neon edges, scan-lines), with Save, Duplicate, Delete, Export/Import (.json files in the `themes` folder beside the settings file, or drop a file onto the manager), and "Save current style as default theme" / "Reset to default theme".
+- **Tags & categories manager:** painted pencil, cross and plus icons; deleting a tag or category asks you to type its name first.

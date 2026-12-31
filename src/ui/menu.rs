@@ -132,12 +132,20 @@ fn prefs_menu(app: &mut App, ui: &mut Ui) {
         changed |= ui.radio_value(&mut app.cfg.editor, Editor::Notepad, "Notepad").clicked();
     });
     ui.menu_button("Theme", |ui| {
-        let before = app.cfg.dark;
-        changed |= ui.radio_value(&mut app.cfg.dark, true, "Dark").clicked();
-        changed |= ui.radio_value(&mut app.cfg.dark, false, "Light").clicked();
-        if before != app.cfg.dark {
-            ui.ctx().set_theme(if app.cfg.dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
-            app.theme_anim = Some((before, ui.ctx().input(|i| i.time)));
+        let cur = app.cfg.active_theme();
+        let mut all = crate::theme::ThemeDef::builtins();
+        all.extend(app.cfg.user_themes.iter().cloned());
+        for t in all {
+            if ui.radio(cur.name == t.name, &t.name).clicked() && cur.name != t.name {
+                let ctx = ui.ctx().clone();
+                app.set_theme(&ctx, t);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Theme manager…").clicked() {
+            app.dialog = Some(Dialog::Themes { msg: String::new(), import_path: String::new() });
+            ui.close();
         }
     });
     ui.menu_button("Rescan folders", |ui| {

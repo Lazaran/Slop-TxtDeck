@@ -30,6 +30,7 @@ struct Gpu {
     u_time: Option<glow::UniformLocation>,
     u_size: Option<glow::UniformLocation>,
     u_outline: Option<glow::UniformLocation>,
+    u_look: Option<glow::UniformLocation>,
     attribs: Vec<(u32, i32, i32)>, // location, components, float offset
 }
 
@@ -111,6 +112,8 @@ const FRAG: &str = r#"
 #endif
 uniform float u_time;
 uniform vec3 u_outline;
+// x: glow (rim light), y: shimmer strength, z: shimmer speed
+uniform vec3 u_look;
 V vec2 v_uv;
 V vec4 v_base;
 V vec4 v_misc;
@@ -128,15 +131,15 @@ vec3 hsv(float h, float s, float v) {
 // one tag: a soft band in the tag's color across the ball at the tag's own angle, drifting back and forth
 vec3 shimmer(vec3 col, vec3 tag, float t, float n, vec2 uv, float z) {
     float phase = v_misc.y;
-    float ang = u_time * 0.55 + phase + t * 6.2831853 / max(n, 1.0) + t * 0.9;
+    float ang = u_time * u_look.z * 0.55 + phase + t * 6.2831853 / max(n, 1.0) + t * 0.9;
     vec2 dir = vec2(cos(ang), sin(ang));
     float s = dot(uv, dir);
-    float c = 0.8 * sin(u_time * 0.9 + phase * 1.3 + t * 2.1);
+    float c = 0.8 * sin(u_time * u_look.z * 0.9 + phase * 1.3 + t * 2.1);
     float d = (s - c) / 0.46;
     float band = exp(-d * d);
     // only the tag's own color, a touch lighter at the heart of the band
     vec3 bandcol = mix(tag, vec3(1.0), 0.16 * band);
-    return mix(col, bandcol, band * 0.85 * (0.5 + 0.5 * z));
+    return mix(col, bandcol, clamp(band * 0.85 * u_look.y, 0.0, 1.0) * (0.5 + 0.5 * z));
 }
 
 void main() {
@@ -157,6 +160,9 @@ void main() {
     if (n_tags > 4.5) col = shimmer(col, v_t4, 4.0, n_tags, v_uv, z);
     float spec = pow(max(dot(n, normalize(L + vec3(0.0, 0.0, 1.0))), 0.0), 28.0) * 0.3;
     col += vec3(spec);
+    // neon rim light: the edge of the ball lights up in its own color
+    float fres = pow(1.0 - z, 2.2);
+    col += v_base.rgb * fres * 0.9 * u_look.x + vec3(fres * 0.18 * u_look.x);
     float ow = 1.6 * px;
     float rim = smoothstep(1.0 - ow - px, 1.0 - ow, r);
     col = mix(col, u_outline, rim);
@@ -208,6 +214,7 @@ fn init(gl: &glow::Context) -> Result<Gpu, String> {
             u_time: gl.get_uniform_location(program, "u_time"),
             u_size: gl.get_uniform_location(program, "u_size"),
             u_outline: gl.get_uniform_location(program, "u_outline"),
+            u_look: gl.get_uniform_location(program, "u_look"),
             program,
             vao,
             vbo,
@@ -217,7 +224,7 @@ fn init(gl: &glow::Context) -> Result<Gpu, String> {
 }
 
 /// Draw the prepared vertices. Called from inside the paint callback, where the viewport is the view's rectangle.
-pub fn draw(shared: &Shared, gl: &glow::Context, verts: &[f32], size: [f32; 2], time: f32, outline: [f32; 3]) {
+pub fn draw(shared: &Shared, gl: &glow::Context, verts: &[f32], size: [f32; 2], time: f32, outline: [f32; 3], look: [f32; 3]) {
     let mut guard = shared.state.lock().unwrap();
     if guard.is_none() {
         match init(gl) {
@@ -241,6 +248,7 @@ pub fn draw(shared: &Shared, gl: &glow::Context, verts: &[f32], size: [f32; 2], 
         gl.uniform_1_f32(g.u_time.as_ref(), time);
         gl.uniform_2_f32(g.u_size.as_ref(), size[0], size[1]);
         gl.uniform_3_f32(g.u_outline.as_ref(), outline[0], outline[1], outline[2]);
+        gl.uniform_3_f32(g.u_look.as_ref(), look[0], look[1], look[2]);
         gl.bind_vertex_array(g.vao);
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(g.vbo));
         let bytes = std::slice::from_raw_parts(verts.as_ptr() as *const u8, std::mem::size_of_val(verts));

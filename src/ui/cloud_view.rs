@@ -101,8 +101,23 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     let size = vec2(ui.available_width(), (ui.available_height() - 6.0).max(320.0));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 14.0, if th.dark { rgb(0x0f1213) } else { rgb(0xfbfaf6) });
-    painter.rect_stroke(rect, 14.0, Stroke::new(1.0, th.line), StrokeKind::Inside);
+    painter.rect_filled(rect, 14.0, th.cloud_bg);
+    if th.scanlines > 0.01 {
+        let mut y = rect.top() + 3.0;
+        let col = alpha(if th.dark { Color32::WHITE } else { Color32::BLACK }, 0.035 * th.scanlines.min(1.5));
+        while y < rect.bottom() {
+            painter.line_segment([pos2(rect.left() + 6.0, y), pos2(rect.right() - 6.0, y)], Stroke::new(1.0, col));
+            y += 3.0;
+        }
+    }
+    if th.neon > 0.01 {
+        let k = th.neon.min(1.0);
+        painter.rect_stroke(rect, 14.0, Stroke::new(5.0, alpha(th.accent, 0.07 * k)), StrokeKind::Inside);
+        painter.rect_stroke(rect, 14.0, Stroke::new(2.5, alpha(th.accent, 0.12 * k)), StrokeKind::Inside);
+        painter.rect_stroke(rect, 14.0, Stroke::new(1.0, crate::anim::lerp_color(th.line, th.accent, 0.7 * k)), StrokeKind::Inside);
+    } else {
+        painter.rect_stroke(rect, 14.0, Stroke::new(1.0, th.line), StrokeKind::Inside);
+    }
     if n == 0 || d.group_of.len() != n || graph.out.len() != n || d.layout.node_pos.len() != n || d.layout.centers.len() != d.groups.len() {
         painter.text(rect.center(), Align2::CENTER_CENTER, "No files to show yet.", FontId::proportional(15.0), th.muted);
         return;
@@ -159,15 +174,52 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     let pts: Vec<Projected> = lay.node_pos.iter().map(|&p| pr.project(p)).collect();
     let gpts: Vec<Projected> = lay.centers.iter().map(|&p| pr.project(p)).collect();
     // point size is fixed on screen: the same at every zoom and angle
-    let point_scale = app.cfg.point_scale.clamp(0.3, 6.0);
+    // points grow gently with zoom (square root): zoomed out stays uncrowded, zoomed in is easy to see
+    let point_scale = app.cfg.point_scale.clamp(0.3, 6.0) * app.cam.zoom.clamp(0.2, 8.0).sqrt();
     let node_r = |i: usize| -> f32 {
         let norm = (files[i].size as f32 + 1.0).ln() / (d.max_size as f32 + 1.0).ln();
-        // the same size at every zoom and angle: zooming in only spreads the points apart
+        // size follows zoom gently; viewing angle never changes it
         (3.4 + 6.4 * norm) * point_scale
     };
     let store_has = |prefix: &str| app.store.colors.keys().any(|k| k.starts_with(prefix));
     let has_link_colors = store_has("link:");
     let has_file_colors = store_has("file:");
+
+    // ---- star dust: tiny specks scattered through the space; they shift against each other as you rotate and zoom
+    if th.dust > 0.01 {
+        let count = (150.0 * th.dust.min(3.0)) as usize;
+        let tt = now as f32;
+        let hash = |k: u32, salt: u32| -> f32 {
+            let mut h = k.wrapping_mul(0x9e37_79b1) ^ salt.wrapping_mul(0x85eb_ca6b);
+            h ^= h >> 15;
+            h = h.wrapping_mul(0x2c1b_3c6d);
+            h ^= h >> 12;
+            h = h.wrapping_mul(0x297a_2d39);
+            h ^= h >> 15;
+            (h & 0xffff) as f32 / 65535.0
+        };
+        let span = ext * 1.7;
+        for k in 0..count as u32 {
+            let ph = hash(k, 7) * 6.283;
+            let p = [
+                (hash(k, 1) * 2.0 - 1.0) * span + (tt * 0.05 + ph).sin() * ext * 0.05,
+                (hash(k, 2) * 2.0 - 1.0) * span + (tt * 0.04 + ph * 1.3).cos() * ext * 0.05,
+                (hash(k, 3) * 2.0 - 1.0) * span + (tt * 0.03 + ph * 0.7).sin() * ext * 0.05,
+            ];
+            let q = pr.project(p);
+            let pos = pos2(q.x, q.y);
+            if !rect.contains(pos) {
+                continue;
+            }
+            // nearer specks are bigger and brighter, so the depth reads
+            let near = (q.s * 0.8).clamp(0.45, 1.6);
+            let size = (0.6 + 1.3 * hash(k, 4)) * near * (0.8 + 0.2 * app.cam.zoom.clamp(0.2, 8.0).sqrt());
+            let a = (0.12 + 0.4 * hash(k, 5)) * near * th.dust.min(1.6);
+            let col = if hash(k, 6) > 0.8 { th.accent } else if th.dark { th.text } else { th.muted };
+            painter.circle_filled(pos, size, alpha(col, a.clamp(0.0, 0.8)));
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+    }
 
     // ---- links as screen-space curves
     let mut lines: Vec<LinkLine> = Vec::new();
@@ -441,7 +493,7 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         let hov = hit == Hit::Group(g);
         let is_target = drop_target == Some(g);
         let moving = dragged_group.is_some_and(|m| inside(&d, g, m));
-        let mut body = if hov { 0.16 } else { 0.07 };
+        let mut body = (if hov { 0.16 } else { 0.07 }) * th.sphere;
         if is_target {
             body = 0.26;
         }
@@ -529,6 +581,11 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         let a = crate::anim::tween(&ctx, nid.with("a"), state) * cloud::depth_fade(pts[i].z, ext);
         let base = crate::anim::tween_color(&ctx, nid.with("c"), base);
         let selected = app.selected.as_deref() == Some(files[i].rel.as_str());
+        if th.glow > 0.01 {
+            let g = th.glow.min(2.0);
+            painter.circle_filled(c, r * 2.4, alpha(base, 0.05 * g * a));
+            painter.circle_filled(c, r * 1.7, alpha(base, 0.09 * g * a));
+        }
         if tag_on && d.lit[i] {
             painter.circle_filled(c, r + 8.0, alpha(th.accent, 0.28));
         }
@@ -556,11 +613,12 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         let verts = Arc::new(crate::gl_points::build_vertices(&balls));
         let shared = app.gl_points.clone();
         let size = [rect.width(), rect.height()];
-        let outline = { let o = if th.dark { rgb(0x0f1213) } else { rgb(0xfbfaf6) }; [o.r() as f32 / 255.0, o.g() as f32 / 255.0, o.b() as f32 / 255.0] };
+        let outline = { let o = th.cloud_bg; [o.r() as f32 / 255.0, o.g() as f32 / 255.0, o.b() as f32 / 255.0] };
+        let look = [th.glow, th.shimmer, th.shimmer_speed];
         painter.add(egui::PaintCallback {
             rect,
             callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, p| {
-                crate::gl_points::draw(&shared, p.gl(), &verts, size, time, outline);
+                crate::gl_points::draw(&shared, p.gl(), &verts, size, time, outline, look);
             })),
         });
     }
@@ -759,7 +817,7 @@ fn cam_phase(cam: &cloud::Camera) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn draw_point(p: &egui::Painter, c: Pos2, r: f32, base: Color32, tags: &[Color32], a: f32, time: f32, phase: f32, th: &Theme) {
     p.circle_filled(c, r, alpha(base, a));
-    p.circle_stroke(c, r, Stroke::new(1.6, alpha(if th.dark { rgb(0x0f1213) } else { rgb(0xfbfaf6) }, a)));
+    p.circle_stroke(c, r, Stroke::new(1.6, alpha(th.cloud_bg, a)));
     let k = tags.len();
     for (t, &tc) in tags.iter().enumerate() {
         let ang = time * 0.9 + phase + t as f32 * std::f32::consts::TAU / k.max(1) as f32;

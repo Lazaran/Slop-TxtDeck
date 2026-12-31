@@ -242,7 +242,7 @@ pub fn tag_menu(app: &mut App, ui: &mut Ui, th: &Theme, tag: &str) {
         ui.close();
     }
     if ui.button("Delete tag").clicked() {
-        app.delete_tag(tag);
+        app.dialog = Some(Dialog::TypeToDelete { kind: crate::RenameKind::Tag, target: tag.to_string(), typed: String::new() });
         ui.close();
     }
     ui.separator();

@@ -35,12 +35,21 @@ pub struct Theme {
     pub accent: Color32,
     pub on_accent: Color32,
     pub danger: Color32,
+    pub cloud_bg: Color32,
     pub dark: bool,
+    pub glow: f32,
+    pub shimmer: f32,
+    pub shimmer_speed: f32,
+    pub sphere: f32,
+    pub dust: f32,
+    pub neon: f32,
+    pub scanlines: f32,
 }
 
 impl Theme {
     pub fn lerp(a: &Theme, b: &Theme, k: f32) -> Theme {
         let l = |x, y| crate::anim::lerp_color(x, y, k);
+        let f = |x: f32, y: f32| x + (y - x) * k;
         Theme {
             bg: l(a.bg, b.bg),
             panel: l(a.panel, b.panel),
@@ -51,41 +60,41 @@ impl Theme {
             accent: l(a.accent, b.accent),
             on_accent: l(a.on_accent, b.on_accent),
             danger: l(a.danger, b.danger),
+            cloud_bg: l(a.cloud_bg, b.cloud_bg),
             dark: b.dark,
+            glow: f(a.glow, b.glow),
+            shimmer: f(a.shimmer, b.shimmer),
+            shimmer_speed: f(a.shimmer_speed, b.shimmer_speed),
+            sphere: f(a.sphere, b.sphere),
+            dust: f(a.dust, b.dust),
+            neon: f(a.neon, b.neon),
+            scanlines: f(a.scanlines, b.scanlines),
         }
     }
 }
 
-pub fn theme(dark: bool) -> Theme {
-    if dark {
-        Theme {
-            bg: rgb(0x0d0f10),
-            panel: rgb(0x121516),
-            card: rgb(0x14181a),
-            line: rgb(0x2a3235),
-            text: rgb(0xece9e1),
-            muted: rgb(0x9ba4a8),
-            accent: rgb(0x0bda51),
-            on_accent: rgb(0x04170a),
-            danger: rgb(0xff8a7a),
-            dark,
-        }
-    } else {
-        Theme {
-            bg: rgb(0xf4f2ec),
-            panel: rgb(0xebe8e0),
-            card: rgb(0xffffff),
-            line: rgb(0xd2ccbf),
-            text: rgb(0x1d1f20),
-            muted: rgb(0x586266),
-            accent: rgb(0x08a63e),
-            on_accent: rgb(0xffffff),
-            danger: rgb(0xb3321f),
-            dark,
-        }
+pub fn theme_of(t: &crate::theme::ThemeDef) -> Theme {
+    Theme {
+        bg: rgb(t.bg),
+        panel: rgb(t.panel),
+        card: rgb(t.card),
+        line: rgb(t.line),
+        text: rgb(t.text),
+        muted: rgb(t.muted),
+        accent: rgb(t.accent),
+        on_accent: rgb(t.on_accent),
+        danger: rgb(t.danger),
+        cloud_bg: rgb(t.cloud_bg),
+        dark: t.dark,
+        glow: t.glow,
+        shimmer: t.shimmer,
+        shimmer_speed: t.shimmer_speed,
+        sphere: t.sphere,
+        dust: t.dust,
+        neon: t.neon,
+        scanlines: t.scanlines,
     }
 }
-
 
 fn cat_color(th: &Theme, d: &crate::Derived, cat: Option<usize>) -> Color32 {
     match cat {
@@ -167,9 +176,9 @@ pub fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-pub fn apply_theme(ctx: &egui::Context, dark: bool) {
-    ctx.set_theme(if dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
-    apply_theme_with(ctx, &theme(dark));
+pub fn apply_theme(ctx: &egui::Context, def: &crate::theme::ThemeDef) {
+    ctx.set_theme(if def.dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
+    apply_theme_with(ctx, &theme_of(def));
 }
 
 /// Applies a (possibly half-way blended) set of colors; used every frame while the theme fades.
@@ -199,9 +208,18 @@ pub fn apply_theme_with(ctx: &egui::Context, th: &Theme) {
     v.widgets.inactive.weak_bg_fill = th.panel;
     v.widgets.inactive.bg_fill = th.panel;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, th.line);
-    v.widgets.hovered.weak_bg_fill = if dark { rgb(0x1f2629) } else { rgb(0xe0dccf) };
+    v.widgets.hovered.weak_bg_fill = if dark { crate::anim::lerp_color(th.panel, th.text, 0.1) } else { rgb(0xe0dccf) };
     v.widgets.hovered.bg_fill = v.widgets.hovered.weak_bg_fill;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, th.muted);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, crate::anim::lerp_color(th.muted, th.accent, th.neon.clamp(0.0, 1.0)));
+    if th.neon > 0.0 {
+        // glowing edges: borders lean toward the accent, and the focused/active widgets and popups get a soft halo
+        let k = th.neon.clamp(0.0, 1.0);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, crate::anim::lerp_color(th.line, th.accent, 0.18 * k));
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, crate::anim::lerp_color(th.line, th.accent, 0.22 * k));
+        v.window_stroke = Stroke::new(1.0, crate::anim::lerp_color(th.line, th.accent, 0.55 * k));
+        v.window_shadow = egui::epaint::Shadow { offset: [0, 0], blur: 24, spread: 2, color: alpha(th.accent, 0.22 * k) };
+        v.popup_shadow = v.window_shadow;
+    }
     v.widgets.hovered.fg_stroke.color = th.text;
     v.widgets.active.fg_stroke.color = th.text;
     ctx.set_visuals(v);
@@ -310,21 +328,32 @@ fn shorten(path: &str, max: usize) -> String {
 pub fn draw(app: &mut App, ui: &mut Ui) {
     let ctx = ui.ctx().clone();
     crate::anim::publish(&ctx, &app.cfg.interp);
+    let target = theme_of(&app.cfg.active_theme());
     let th = match app.theme_anim {
-        Some((from_dark, start)) => {
+        Some((from, start)) => {
             let t = ((ctx.input(|i| i.time) - start) / (app.cfg.interp.duration_ms as f64 / 1000.0 * 0.7).max(0.15)) as f32;
             if t >= 1.0 {
                 app.theme_anim = None;
-                apply_theme(&ctx, app.cfg.dark);
-                theme(app.cfg.dark)
+                apply_theme_with(&ctx, &target);
+                target
             } else {
-                let th = Theme::lerp(&theme(from_dark), &theme(app.cfg.dark), crate::anim::ease(app.cfg.interp.curve, t).clamp(0.0, 1.0));
+                let th = Theme::lerp(&from, &target, crate::anim::ease(app.cfg.interp.curve, t).clamp(0.0, 1.0));
                 apply_theme_with(&ctx, &th);
                 ctx.request_repaint();
                 th
             }
         }
-        None => theme(app.cfg.dark),
+        None => {
+            // live edits in the theme manager show at once
+            let key = format!("{:?}", app.cfg.theme);
+            let seen: Option<String> = ctx.data(|d| d.get_temp(egui::Id::new("theme-key")));
+            if seen.as_deref() != Some(key.as_str()) {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("theme-key"), key));
+                ctx.set_theme(if target.dark { egui::ThemePreference::Dark } else { egui::ThemePreference::Light });
+                apply_theme_with(&ctx, &target);
+            }
+            target
+        }
     };
     if app.root.is_none() {
         egui::CentralPanel::default().frame(Frame::new().fill(th.bg)).show(ui, |ui| welcome(app, ui, &th));

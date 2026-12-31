@@ -82,14 +82,34 @@ fn build_rows(app: &App) -> Vec<Row> {
             return;
         }
         if let Some(k) = kids.get(path) {
-            for c in k {
+            let mut k = k.clone();
+            if app.list_sort.0 == 0 && !app.list_sort.1 {
+                k.reverse();
+            }
+            for c in &k {
                 let nm = c.rsplit('/').next().unwrap_or(c).to_string();
                 walk(c, nm, depth + 1, app, kids, per, counts, filtering, rows);
             }
         }
         if let Some(fs) = per.get(path) {
             let mut fs = fs.clone();
-            fs.sort_by_key(|&i| app.files[i].name.to_lowercase());
+            let (col, asc) = app.list_sort;
+            let cat = |i: usize| app.store.meta(&app.files[i].key).and_then(|m| m.category.clone()).unwrap_or_default().to_lowercase();
+            let tags = |i: usize| app.store.meta(&app.files[i].key).map(|m| m.tags.iter().cloned().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+            let links = |i: usize| app.graph.out[i].len() + app.graph.inn[i].len();
+            fs.sort_by(|&a, &b| {
+                let (fa, fb) = (&app.files[a], &app.files[b]);
+                let by_name = fa.name.to_lowercase().cmp(&fb.name.to_lowercase());
+                let o = match col {
+                    1 => cat(a).cmp(&cat(b)),
+                    2 => tags(a).cmp(&tags(b)),
+                    3 => links(a).cmp(&links(b)),
+                    4 => fa.created.cmp(&fb.created),
+                    _ => by_name,
+                };
+                let o = if asc { o } else { o.reverse() };
+                o.then(by_name)
+            });
             for i in fs {
                 rows.push(Row::File { idx: i, depth: depth + 1 });
             }
@@ -137,12 +157,28 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
 
     // header
     let (hr, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
-    let hp = ui.painter();
+    let hp = ui.painter().clone();
     let mut x = hr.left() + 12.0;
-    for (label, cw) in [("NAME", c_name), ("CATEGORY", c_cat), ("TAGS", c_tags), ("LINKS", c_links), ("CREATED", c_created)] {
-        hp.text(pos2(x, hr.center().y), Align2::LEFT_CENTER, label, FontId::proportional(11.0), th.muted);
+    for (n, (label, cw)) in [("NAME", c_name), ("CATEGORY", c_cat), ("TAGS", c_tags), ("LINKS", c_links), ("CREATED", c_created)].into_iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(x - 6.0, hr.top()), vec2(cw, hr.height()));
+        let r = ui.interact(cell, egui::Id::new(("list-head", n)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let on = app.list_sort.0 as usize == n;
+        let col = if on { th.text } else if r.hovered() { th.text.gamma_multiply(0.8) } else { th.muted };
+        let g = hp.layout_no_wrap(label.to_string(), FontId::proportional(11.0), col);
+        let gw = g.size().x;
+        hp.galley(pos2(x, hr.center().y - g.size().y / 2.0), g, col);
+        if on {
+            // a small painted arrow: up = A→Z, down = Z→A
+            let c = pos2(x + gw + 10.0, hr.center().y);
+            let d = if app.list_sort.1 { -3.0 } else { 3.0 };
+            hp.add(egui::Shape::convex_polygon(vec![pos2(c.x - 4.0, c.y - d), pos2(c.x + 4.0, c.y - d), pos2(c.x, c.y + d)], th.accent, Stroke::NONE));
+        }
+        if r.clicked() {
+            app.list_sort = if on { (n as u8, !app.list_sort.1) } else { (n as u8, n != 4 && n != 3) };
+        }
         x += cw;
     }
+    let hp = &hp;
     hp.line_segment([pos2(hr.left(), hr.bottom()), pos2(hr.right(), hr.bottom())], Stroke::new(1.0, th.line));
 
     if rows.is_empty() {
@@ -375,9 +411,9 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                 if !(p_down && s_down) {
                     if let (Ok(()), Some((_, t))) = (&verdict, &target) {
                         if is_folder {
-                            app.move_cloud(&what, t);
+                            app.move_cloud_as(&what, t, crate::GroupBy::Folder);
                         } else {
-                            app.move_file_to_cloud(&what, t);
+                            app.move_file_as(&what, t, crate::GroupBy::Folder);
                         }
                     } else if let Err(why) = &verdict {
                         app.status = why.clone();
