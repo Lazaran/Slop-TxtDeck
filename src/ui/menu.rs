@@ -178,6 +178,19 @@ fn prefs_menu(app: &mut App, ui: &mut Ui) {
             ui.close();
         }
     });
+    ui.menu_button("Cloud points & hover", |ui| {
+        ui.set_min_width(260.0);
+        ui.label("Point size");
+        changed |= ui.add(egui::Slider::new(&mut app.cfg.point_scale, 0.5..=5.0).step_by(0.1).suffix("×")).changed();
+        ui.add_space(4.0);
+        ui.label("Wait before hover info appears");
+        changed |= ui.add(egui::Slider::new(&mut app.cfg.hover_delay, 0.0..=8.0).step_by(0.1).suffix(" s")).changed();
+        if ui.button("Reset both").clicked() {
+            app.cfg.point_scale = 2.0;
+            app.cfg.hover_delay = 2.0;
+            changed = true;
+        }
+    });
     ui.menu_button("Cloud file placement", |ui| {
         let before = app.cfg.cloud_layout;
         ui.radio_value(&mut app.cfg.cloud_layout, cloud::PosMode::Linked, "Linked files cluster together");

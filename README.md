@@ -67,3 +67,13 @@ copy). Undoing or redoing a move flies the points to their places in the Cloud, 
 ## If a window misbehaves
 TxtDeck writes warnings and window events to `txtdeck.log`, next to its settings file (`txtdeck-settings.json`, which sits
 beside the .exe when that folder is writable). Send that file along with a description of what you see.
+
+## Round 6
+
+- **Preferences → Cloud points & hover:** point size (0.5–5×, default 2×) and hover delay (0–8 s, default 2 s) for the cloud's name/tag pills.
+- **Smooth moves:** points and clouds now glide in straight lines from old to new place instead of shrinking and growing.
+- **List view drag-move:** hold the left button on a file or folder, press the right button too, and drop it on a folder row.
+- **Every window is the same:** each OS window has the File / Edit / Preferences / Window menu bar and status bar. Closing a window sends its tabs back to the main window. Drag a tab out of any window and release it over another TxtDeck window to dock it there (empty space makes a new window). Right-click a tab for "Close tab" and "Move to…".
+- **Tabs:** compact rounded rectangles, no close or collapse buttons; right-click a tab to close it. Margins around panes are much tighter.
+- **Tags & categories manager** (Window menu, or "Open manager" in a Category/Tags submenu; hidden by default): recolor, rename (an existing name merges), delete. Deleting a category makes its files Uncategorized and moves its sub-categories up one level. All of it is undoable.
+- **Tag menu:** right-click a tag on a card, list row, in Details or in the filter bar for Rename…, Change color…, Delete tag, Open manager.

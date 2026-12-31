@@ -47,6 +47,11 @@ pub fn item_menu(app: &mut App, ui: &mut Ui, th: &Theme, rel: &str) {
 
     // ---- category
     ui.menu_button("Category", |ui| {
+        if ui.button("Open manager").clicked() {
+            app.dock_cmds.push(super::dock::Cmd::Open(super::dock::Tab::Manager));
+            ui.close();
+        }
+        ui.separator();
         // a fixed width, so that what is drawn and what counts as "inside the menu" are the same size
         ui.set_min_width(260.0);
         ui.set_max_width(260.0);
@@ -80,6 +85,11 @@ pub fn item_menu(app: &mut App, ui: &mut Ui, th: &Theme, rel: &str) {
 
     // ---- tags: tick or untick any existing tag, or add a new one
     ui.menu_button("Tags", |ui| {
+        if ui.button("Open manager").clicked() {
+            app.dock_cmds.push(super::dock::Cmd::Open(super::dock::Tab::Manager));
+            ui.close();
+        }
+        ui.separator();
         // a fixed width, so that what is drawn and what counts as "inside the menu" are the same size
         ui.set_min_width(260.0);
         ui.set_max_width(260.0);
@@ -209,6 +219,35 @@ pub fn item_menu(app: &mut App, ui: &mut Ui, th: &Theme, rel: &str) {
     ui.separator();
     if ui.button("Delete…").clicked() {
         app.dialog = Some(Dialog::ConfirmDelete { rel: rel.to_string() });
+        ui.close();
+    }
+}
+
+/// The small right-click menu of a tag, wherever a tag is shown.
+pub fn tag_menu(app: &mut App, ui: &mut Ui, th: &Theme, tag: &str) {
+    ui.label(RichText::new(format!("#{tag}")).strong());
+    ui.separator();
+    if ui.button("Rename…").clicked() {
+        app.dialog = Some(Dialog::Rename { kind: crate::RenameKind::Tag, target: tag.to_string(), name: tag.to_string(), error: String::new() });
+        ui.close();
+    }
+    if ui.button("Change color…").clicked() {
+        open_color(app, th, ColorTarget::Tag(tag.to_string()));
+        ui.close();
+    }
+    if app.store.color(&format!("tag:{tag}")).is_some() && ui.button("Reset color").clicked() {
+        app.checkpoint("reset tag color", &[]);
+        app.store.set_color(&format!("tag:{tag}"), None);
+        app.mark_store_changed();
+        ui.close();
+    }
+    if ui.button("Delete tag").clicked() {
+        app.delete_tag(tag);
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Open manager").clicked() {
+        app.dock_cmds.push(super::dock::Cmd::Open(super::dock::Tab::Manager));
         ui.close();
     }
 }

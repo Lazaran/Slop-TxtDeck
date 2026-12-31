@@ -201,6 +201,9 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         let (full, _) = ui.allocate_exact_size(vec2(w, total.max(1.0)), Sense::hover());
         let origin = full.min;
         let first = offsets.partition_point(|&o| o + 0.001 < viewport.top()).saturating_sub(1).min(rows.len().saturating_sub(1));
+        let mut tag_hits: Vec<(Rect, String, egui::Id)> = Vec::new();
+        let mut row_rects: Vec<(Rect, bool, String)> = Vec::new();
+        let carrying = app.list_drag.is_some();
         let mut r = first;
         while r < rows.len() && offsets[r] <= viewport.bottom() {
             let sc = scale[r];
@@ -218,6 +221,12 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
             };
             let id = egui::Id::new(("list-row", key.as_str()));
             let resp = ui.interact(vis, id, if sc > 0.95 { Sense::click() } else { Sense::hover() });
+            if sc > 0.95 {
+                match &rows[r] {
+                    Row::Folder { path, .. } => row_rects.push((vis, true, path.clone())),
+                    Row::File { idx, .. } => row_rects.push((vis, false, files[*idx].rel.clone())),
+                }
+            }
             let mut p = ui.painter_at(vis.intersect(ui.clip_rect()));
             p.set_opacity(sc.clamp(0.0, 1.0));
             let hv = tween(&ctx, id.with("hover"), resp.hovered() as i32 as f32);
@@ -234,7 +243,9 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                         toggle = Some(path.clone());
                     }
                     let path = path.clone();
-                    resp.context_menu(|ui| super::folder_menu(app, ui, &path));
+                    if !carrying {
+                        resp.context_menu(|ui| super::folder_menu(app, ui, &path));
+                    }
                 }
                 Row::File { idx, depth } => {
                     let f = &files[*idx];
@@ -283,7 +294,12 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                                 break;
                             }
                             let w = g.size().x;
-                            p.galley(pos2(tx, rect.center().y - g.size().y / 2.0), g, tc);
+                            let gy = rect.center().y - g.size().y / 2.0;
+                            let hit = Rect::from_min_size(pos2(tx - 2.0, gy), vec2(w + 4.0, g.size().y)).intersect(vis);
+                            if hit.is_positive() && sc > 0.95 {
+                                tag_hits.push((hit, t.clone(), id.with(("tag", t.as_str()))));
+                            }
+                            p.galley(pos2(tx, gy), g, tc);
                             tx += w + 9.0;
                         }
                     }
@@ -300,14 +316,75 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                         select = Some((f.rel.clone(), resp.double_clicked()));
                     }
                     let rel = f.rel.clone();
-                    resp.context_menu(|ui| {
-                        super::item_menu(app, ui, th, &rel);
-                    });
+                    if !carrying {
+                        resp.clone().context_menu(|ui| {
+                            super::item_menu(app, ui, th, &rel);
+                        });
+                    }
                     let names = |v: &[usize]| if v.is_empty() { "none".to_string() } else { v.iter().take(8).map(|&j| files[j].stem.clone()).collect::<Vec<_>>().join(", ") };
                     resp.on_hover_text(format!("{}  ·  {}\nLinks to: {}\nLinked from: {}", f.rel, human_size(f.size), names(&graph.out[*idx]), names(&graph.inn[*idx])));
                 }
             }
             r += 1;
+        }
+
+        for (hit, t, hid) in tag_hits {
+            let tr = ui.interact(hit, hid, Sense::click());
+            if tr.clicked() {
+                app.filters.tag = if app.filters.tag.as_deref() == Some(t.as_str()) { None } else { Some(t.clone()) };
+                app.dirty = true;
+            }
+            tr.on_hover_cursor(egui::CursorIcon::PointingHand).context_menu(|ui| super::tag_menu(app, ui, th, &t));
+        }
+
+        // hold the left button on a file or folder, then press the right one too: carry it onto a folder row
+        {
+            let (p_down, s_down, p_pressed, s_pressed, ptr) =
+                ui.input(|i| (i.pointer.primary_down(), i.pointer.secondary_down(), i.pointer.primary_pressed(), i.pointer.secondary_pressed(), i.pointer.latest_pos()));
+            let under = ptr.and_then(|pt| row_rects.iter().find(|(r, _, _)| r.contains(pt)).cloned());
+            if p_pressed {
+                app.list_press = under.as_ref().map(|(_, folder, path)| (*folder, path.clone()));
+            }
+            if app.list_drag.is_none() && p_down && s_pressed && under.is_some() {
+                app.list_drag = app.list_press.clone();
+            }
+            if let Some((is_folder, what)) = app.list_drag.clone() {
+                let target = under.as_ref().filter(|(_, f, _)| *f).map(|(r, _, t)| (*r, t.clone()));
+                let verdict: Result<(), String> = match &target {
+                    None => Err("Drop it on a folder row".into()),
+                    Some((_, t)) if is_folder && (t == &what || t.starts_with(&format!("{what}/"))) => Err("A folder cannot go inside itself".into()),
+                    Some(_) => Ok(()),
+                };
+                let tint = if verdict.is_ok() { th.accent } else { th.danger };
+                if let Some((r, _)) = &target {
+                    ui.painter().rect_stroke(r.shrink2(vec2(0.0, 1.0)), 6.0, Stroke::new(2.0, tint), egui::StrokeKind::Inside);
+                }
+                if let Some(pt) = ptr {
+                    let name = what.rsplit('/').next().unwrap_or(&what).trim_end_matches(".txt").to_string();
+                    let label = match &verdict {
+                        Ok(()) => format!("Move {name}"),
+                        Err(why) => why.clone(),
+                    };
+                    let g = ui.painter().layout_no_wrap(label, FontId::proportional(13.0), tint);
+                    let br = Rect::from_min_size(pt + vec2(14.0, 14.0), g.size() + vec2(16.0, 8.0));
+                    ui.painter().rect_filled(br, 8.0, th.panel);
+                    ui.painter().rect_stroke(br, 8.0, Stroke::new(1.0, tint), egui::StrokeKind::Inside);
+                    ui.painter().galley(br.min + vec2(8.0, 4.0), g, tint);
+                }
+                ui.ctx().request_repaint();
+                if !(p_down && s_down) {
+                    if let (Ok(()), Some((_, t))) = (&verdict, &target) {
+                        if is_folder {
+                            app.move_cloud(&what, t);
+                        } else {
+                            app.move_file_to_cloud(&what, t);
+                        }
+                    } else if let Err(why) = &verdict {
+                        app.status = why.clone();
+                    }
+                    app.list_drag = None;
+                }
+            }
         }
 
         // folders whose contents are scrolling past stay pinned at the top, stacked like an outline

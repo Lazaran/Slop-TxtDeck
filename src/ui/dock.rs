@@ -15,9 +15,10 @@ pub enum Tab {
     Cards,
     Cloud,
     List,
+    Manager,
 }
 
-pub const ALL_TABS: [Tab; 6] = [Tab::Folders, Tab::Filters, Tab::Cards, Tab::Cloud, Tab::List, Tab::Details];
+pub const ALL_TABS: [Tab; 7] = [Tab::Folders, Tab::Filters, Tab::Cards, Tab::Cloud, Tab::List, Tab::Details, Tab::Manager];
 
 impl Tab {
     pub fn title(self) -> &'static str {
@@ -28,6 +29,7 @@ impl Tab {
             Tab::Cards => "Cards",
             Tab::Cloud => "Cloud",
             Tab::List => "List",
+            Tab::Manager => "Tags & categories",
         }
     }
 }
@@ -45,6 +47,10 @@ pub fn default_dock() -> DockState<Tab> {
     let [main, _] = s.split_above(main, 0.2, vec![Tab::Filters]);
     let _ = main;
     let [_, _] = s.split_left(NodeIndex::root(), 0.2, vec![Tab::Folders]);
+    #[cfg(debug_assertions)]
+    if std::env::var("TXTDECK_SHOW_MANAGER").is_ok() {
+        dock.main_surface_mut().push_to_focused_leaf(Tab::Manager);
+    }
     dock
 }
 
@@ -68,6 +74,8 @@ pub struct WinCfg {
 }
 
 pub enum Cmd {
+    Close(Tab),
+    Open(Tab),
     NewWindow(Tab, Option<Pos2>),
     ToMain(Tab),
     ToWindow(Tab, u64),
@@ -79,6 +87,7 @@ fn default_size(t: Tab) -> [f32; 2] {
         Tab::Details => [400.0, 720.0],
         Tab::Folders => [320.0, 720.0],
         Tab::Filters => [760.0, 300.0],
+        Tab::Manager => [460.0, 680.0],
     }
 }
 
@@ -141,13 +150,13 @@ struct Origin {
     monitor: egui::Vec2,
 }
 
-/// `pos` is relative to the main window; windows want screen coordinates, kept inside the screen.
+/// `pos` is a screen position (None = near the main window); the window is kept inside the screen.
 fn new_window(app: &mut App, tab: Tab, pos: Option<Pos2>, o: Origin) {
     app.next_win += 1;
     let size = default_size(tab);
     let n = app.windows.len() as f32;
-    let rel = pos.map(|p| p - egui::vec2(60.0, 18.0)).unwrap_or(Pos2::new(140.0 + 30.0 * n, 110.0 + 30.0 * n));
-    let mut p = [o.min.x + rel.x, o.min.y + rel.y];
+    let abs = pos.map(|p| p - egui::vec2(60.0, 18.0)).unwrap_or(Pos2::new(o.min.x + 140.0 + 30.0 * n, o.min.y + 110.0 + 30.0 * n));
+    let mut p = [abs.x, abs.y];
     if o.monitor.x > 400.0 && o.monitor.y > 300.0 {
         p[0] = p[0].clamp(0.0, (o.monitor.x - size[0]).max(0.0));
         p[1] = p[1].clamp(0.0, (o.monitor.y - size[1]).max(0.0));
@@ -163,6 +172,21 @@ fn apply_cmds(app: &mut App, o: Origin) {
             Cmd::NewWindow(t, pos) => {
                 if take_tab(app, t) {
                     new_window(app, t, pos, o);
+                }
+            }
+            Cmd::Close(t) => {
+                take_tab(app, t);
+            }
+            Cmd::Open(t) => {
+                let main = app.dock.get_or_insert_with(default_dock);
+                if let Some(p) = main.find_tab(&t) {
+                    let _ = main.set_active_tab(p);
+                } else if let Some(w) = app.windows.iter_mut().find(|w| w.dock.find_tab(&t).is_some()) {
+                    if let Some(p) = w.dock.find_tab(&t) {
+                        let _ = w.dock.set_active_tab(p);
+                    }
+                } else {
+                    main.push_to_focused_leaf(t);
                 }
             }
             Cmd::ToMain(t) => {
@@ -219,6 +243,11 @@ impl TabViewer for Viewer<'_> {
     }
 
     fn context_menu(&mut self, ui: &mut Ui, tab: &mut Tab, _path: egui_dock::NodePath) {
+        if ui.button("Close tab").clicked() {
+            self.app.dock_cmds.push(Cmd::Close(*tab));
+            ui.close();
+        }
+        ui.separator();
         if ui.button("Move to a new window").clicked() {
             self.app.dock_cmds.push(Cmd::NewWindow(*tab, None));
             ui.close();
@@ -235,24 +264,39 @@ impl TabViewer for Viewer<'_> {
         }
     }
 
-    /// Letting go of a tab outside the window it came from turns it into a window of its own.
+    /// Carry a tab over to another window: let go of it over that window and it docks there;
+    /// let go of it over no window at all and it becomes a window of its own.
     fn on_tab_button(&mut self, tab: &mut Tab, response: &egui::Response) {
         let ctx = &response.ctx;
+        let origin = ctx.input(|i| i.viewport().inner_rect).map(|r| r.min).unwrap_or(Pos2::ZERO);
+        let here = |p: Pos2| origin + p.to_vec2();
         if response.dragged() {
             if let Some(p) = ctx.input(|i| i.pointer.latest_pos()) {
-                self.app.tab_drag_last = Some(p);
+                self.app.tab_drag = Some((*tab, self.win_id, here(p)));
             }
+            ctx.request_repaint();
         }
         if response.drag_stopped() {
-            let now = ctx.input(|i| i.pointer.latest_pos());
-            let inside = now.is_some_and(|p| ctx.content_rect().contains(p));
-            if !inside {
-                let local = now.or(self.app.tab_drag_last);
-                let origin = ctx.input(|i| i.viewport().inner_rect).map(|r| r.min);
-                let pos = local.map(|p| origin.map(|o| o + p.to_vec2()).unwrap_or(p));
-                self.app.dock_cmds.push(Cmd::NewWindow(*tab, pos));
+            let screen = ctx.input(|i| i.pointer.latest_pos()).map(here).or(self.app.tab_drag.map(|d| d.2));
+            self.app.tab_drag = None;
+            let Some(sp) = screen else { return };
+            let own = self.app.win_rects.iter().find(|(id, _)| *id == self.win_id).map(|r| r.1);
+            if own.is_some_and(|r| r.contains(sp)) {
+                return; // dropped inside its own window: the dock sorts that out
             }
-            self.app.tab_drag_last = None;
+            let target = self
+                .app
+                .win_rects
+                .iter()
+                .filter(|(id, r)| *id != self.win_id && *id != 0 && r.contains(sp))
+                .map(|(id, _)| *id)
+                .next()
+                .or_else(|| (self.win_id != 0 && self.app.win_rects.iter().any(|(id, r)| *id == 0 && r.contains(sp))).then_some(0));
+            self.app.dock_cmds.push(match target {
+                Some(0) => Cmd::ToMain(*tab),
+                Some(id) => Cmd::ToWindow(*tab, id),
+                None => Cmd::NewWindow(*tab, Some(sp)),
+            });
         }
     }
 
@@ -281,6 +325,7 @@ impl TabViewer for Viewer<'_> {
                 list_toolbar(app, ui, th);
                 list::list_view(app, ui, th);
             }
+            Tab::Manager => super::manager::manager(app, ui, th),
         }
     }
 }
@@ -330,15 +375,15 @@ fn list_toolbar(app: &mut App, ui: &mut Ui, th: &Theme) {
 
 fn dock_style(th: &Theme, ui: &Ui) -> Style {
     let mut s = Style::from_egui(ui.style());
-    let round = CornerRadius::same(99);
-    s.dock_area_padding = Some(Margin::same(6));
+    let round = CornerRadius::same(7);
+    s.dock_area_padding = Some(Margin::same(1));
     s.main_surface_border_stroke = Stroke::NONE;
     s.tab_bar.bg_fill = th.bg;
     s.tab_bar.hline_color = Color32::TRANSPARENT;
-    s.tab_bar.height = 34.0;
+    s.tab_bar.height = 28.0;
     s.tab_bar.corner_radius = CornerRadius::ZERO;
-    s.tab_bar.inner_margin = Margin::symmetric(6, 3);
-    s.tab.spacing = 4.0;
+    s.tab_bar.inner_margin = Margin::symmetric(2, 2);
+    s.tab.spacing = 2.0;
     s.tab.hline_below_active_tab_name = false;
     for (st, active) in [
         (&mut s.tab.active, true),
@@ -357,12 +402,12 @@ fn dock_style(th: &Theme, ui: &Ui) -> Style {
     s.tab.hovered.bg_fill = th.card;
     s.tab.tab_body.bg_fill = th.bg;
     s.tab.tab_body.stroke = Stroke::new(1.0, th.line);
-    s.tab.tab_body.corner_radius = CornerRadius::same(14);
-    s.tab.tab_body.inner_margin = Margin::symmetric(12, 10);
+    s.tab.tab_body.corner_radius = CornerRadius::same(10);
+    s.tab.tab_body.inner_margin = Margin::symmetric(6, 5);
     s.separator.color_idle = th.line;
     s.separator.color_hovered = th.accent;
     s.separator.color_dragged = th.accent;
-    s.separator.width = 3.0;
+    s.separator.width = 2.0;
     s.buttons.close_tab_color = th.muted;
     s.buttons.close_tab_active_color = th.on_accent;
     s.buttons.close_tab_bg_fill = Color32::TRANSPARENT;
@@ -376,8 +421,10 @@ fn show_dock(app: &mut App, dock: &mut DockState<Tab>, ui: &mut Ui, th: &Theme, 
     DockArea::new(dock)
         .id(egui::Id::new(("txtdeck-dock", win_id)))
         .style(style)
-        .show_close_buttons(true)
+        .show_close_buttons(false)
         .show_add_buttons(false)
+        .show_leaf_close_all_buttons(false)
+        .show_leaf_collapse_buttons(false)
         .show_window_close_buttons(true)
         .show_window_collapse_buttons(false)
         .draggable_tabs(true)
@@ -423,6 +470,8 @@ fn show_window(app: &mut App, w: &mut Win, ctx: &egui::Context, th: &Theme, clos
             (v.close_requested(), v.outer_rect, v.inner_rect)
         });
         if close {
+            // we decide what closing means: the tabs go home, and we simply stop showing the window
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             closed.push(wid);
         }
         if warm == 1 || warm == 5 || warm == 30 {
@@ -435,7 +484,7 @@ fn show_window(app: &mut App, w: &mut Win, ctx: &egui::Context, th: &Theme, clos
         if let Some(r) = inner {
             w.size = [r.width(), r.height()];
         }
-        egui::CentralPanel::default().frame(Frame::new().fill(th.bg).inner_margin(Margin::same(4))).show(ui, |ui| show_dock(app, &mut w.dock, ui, th, wid));
+        super::chrome(app, ui, th, wid, &mut |app, ui| show_dock(app, &mut w.dock, ui, th, wid));
     });
 }
 
@@ -477,6 +526,10 @@ pub fn show(app: &mut App, ui: &mut Ui, th: &Theme) {
         }
     }
     wins.retain(|w| w.dock.iter_all_tabs().next().is_some());
+    app.win_rects.retain(|(id, _)| *id == 0 || wins.iter().any(|w| w.id == *id));
+    if app.focus_win != 0 && !wins.iter().any(|w| w.id == app.focus_win) {
+        app.focus_win = 0;
+    }
     // tabs egui_dock floated inside a window become real windows
     let mut torn = harvest(&mut dock);
     for w in wins.iter_mut() {
@@ -487,7 +540,7 @@ pub fn show(app: &mut App, ui: &mut Ui, th: &Theme) {
     for (tabs, pos) in torn {
         for (n, t) in tabs.into_iter().enumerate() {
             let off = n as f32 * 24.0;
-            new_window(app, t, pos.map(|p| p + egui::vec2(off, off)), origin);
+            new_window(app, t, pos.map(|p| origin.min + p.to_vec2() + egui::vec2(off, off)), origin);
         }
     }
     apply_cmds(app, origin);

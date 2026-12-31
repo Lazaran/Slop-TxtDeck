@@ -101,6 +101,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context, th: &Theme) {
                 RenameKind::File => "Rename file",
                 RenameKind::Folder => "Rename folder",
                 RenameKind::Category => "Rename category",
+                RenameKind::Tag => "Rename tag",
             };
             egui::Window::new(title).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
                 ui.set_width(380.0);
@@ -113,7 +114,8 @@ pub fn draw(app: &mut App, ctx: &egui::Context, th: &Theme) {
                 match kind {
                     RenameKind::File => ui.label(RichText::new("The extension is kept. Links to this file in other files are updated.").size(12.0).color(th.muted)),
                     RenameKind::Folder => ui.label(RichText::new("Links written with this folder's path are updated.").size(12.0).color(th.muted)),
-                    RenameKind::Category => ui.label(RichText::new("Files and sub-categories follow.").size(12.0).color(th.muted)),
+                    RenameKind::Category => ui.label(RichText::new("Files and sub-categories follow. An existing name merges them.").size(12.0).color(th.muted)),
+                    RenameKind::Tag => ui.label(RichText::new("Changes the tag on every file. An existing tag name merges them.").size(12.0).color(th.muted)),
                 };
                 if !error.is_empty() {
                     ui.label(RichText::new(&error).color(th.danger));
@@ -127,6 +129,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context, th: &Theme) {
                             RenameKind::File => app.rename_file(&target, &name),
                             RenameKind::Folder => app.rename_folder(&target, &name),
                             RenameKind::Category => app.rename_category_to(&target, &name),
+                            RenameKind::Tag => app.rename_tag(&target, &name),
                         };
                         match res {
                             Ok(()) => done = true,

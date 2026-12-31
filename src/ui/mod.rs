@@ -13,7 +13,8 @@ mod cloud_view;
 mod dock;
 pub use list::ListAnim;
 mod item_menu;
-pub use item_menu::item_menu;
+mod manager;
+pub use item_menu::{item_menu, tag_menu};
 pub use dock::{default_dock, windows_from_cfg, Cmd as DockCmd, Tab, Win, WinCfg};
 mod dialogs;
 mod list;
@@ -325,27 +326,57 @@ pub fn draw(app: &mut App, ui: &mut Ui) {
         }
         None => theme(app.cfg.dark),
     };
-    shortcuts(app, &ctx);
-
     if app.root.is_none() {
         egui::CentralPanel::default().frame(Frame::new().fill(th.bg)).show(ui, |ui| welcome(app, ui, &th));
         return;
     }
 
-    egui::Panel::top("menubar")
-        .resizable(false)
-        .exact_size(36.0)
-        .frame(Frame::new().fill(th.panel).inner_margin(Margin::symmetric(10, 2)))
-        .show(ui, |ui| menu::menu_bar(app, ui, &th));
-    if app.cfg.show_status {
-        egui::Panel::bottom("status")
-            .resizable(false)
-            .exact_size(28.0)
-            .frame(Frame::new().fill(th.bg).inner_margin(Margin::symmetric(24, 4)))
-            .show(ui, |ui| status_bar(app, ui, &th));
+    chrome(app, ui, &th, 0, &mut |app, ui| dock::show(app, ui, &th));
+}
+
+/// What every window has: the menu bar, the dock area and the status bar. `win` is 0 for the main window.
+pub fn chrome(app: &mut App, ui: &mut Ui, th: &Theme, win: u64, body: &mut dyn FnMut(&mut App, &mut Ui)) {
+    let ctx = ui.ctx().clone();
+    let (rect, focused) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().focused));
+    if let Some(r) = rect {
+        match app.win_rects.iter_mut().find(|(id, _)| *id == win) {
+            Some(e) => e.1 = r,
+            None => app.win_rects.push((win, r)),
+        }
     }
-    egui::CentralPanel::default().frame(Frame::new().fill(th.bg).inner_margin(Margin::same(4))).show(ui, |ui| dock::show(app, ui, &th));
-    dialogs::draw(app, &ctx, &th);
+    if focused.unwrap_or(win == 0) {
+        app.focus_win = win;
+    }
+    shortcuts(app, &ctx);
+    egui::Panel::top(egui::Id::new(("menubar", win)))
+        .resizable(false)
+        .exact_size(32.0)
+        .frame(Frame::new().fill(th.panel).inner_margin(Margin::symmetric(8, 2)))
+        .show(ui, |ui| menu::menu_bar(app, ui, th));
+    if app.cfg.show_status {
+        egui::Panel::bottom(egui::Id::new(("status", win)))
+            .resizable(false)
+            .exact_size(26.0)
+            .frame(Frame::new().fill(th.bg).inner_margin(Margin::symmetric(14, 3)))
+            .show(ui, |ui| status_bar(app, ui, th));
+    }
+    egui::CentralPanel::default().frame(Frame::new().fill(th.bg).inner_margin(Margin::same(2))).show(ui, |ui| body(app, ui));
+
+    // a tab is being carried over this window from another one: show where it will land
+    if let Some((_, src, sp)) = app.tab_drag {
+        let mine = app.win_rects.iter().find(|(id, _)| *id == win).map(|r| r.1);
+        if src != win && mine.is_some_and(|r| r.contains(sp)) {
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new(("drop-hint", win))));
+            let r = ctx.content_rect().shrink(4.0);
+            p.rect_filled(r, 12.0, alpha(th.accent, 0.10));
+            p.rect_stroke(r, 12.0, Stroke::new(3.0, th.accent), StrokeKind::Inside);
+            p.text(r.center(), Align2::CENTER_CENTER, "Drop the tab here", FontId::proportional(18.0), th.accent);
+        }
+        ctx.request_repaint();
+    }
+    if app.focus_win == win {
+        dialogs::draw(app, &ctx, th);
+    }
 }
 
 /// Folder that a new file should go to: the selected folder, else the folder of the selected file.
@@ -625,18 +656,7 @@ fn filter_chips(app: &mut App, ui: &mut Ui, th: &Theme) {
                 app.filters.tag = if active { None } else { Some(t.clone()) };
                 app.dirty = true;
             }
-            resp.context_menu(|ui| {
-                if ui.button("Change tag color…").clicked() {
-                    open_color(app, th, crate::ColorTarget::Tag(t.clone()));
-                    ui.close();
-                }
-                if app.store.color(&format!("tag:{t}")).is_some() && ui.button("Reset tag color").clicked() {
-                    app.checkpoint("reset tag color", &[]);
-                    app.store.set_color(&format!("tag:{t}"), None);
-                    app.mark_store_changed();
-                    ui.close();
-                }
-            });
+            resp.context_menu(|ui| tag_menu(app, ui, th, t));
         }
         if d.tags.len() > 16 && ui.add(Button::new(if app.show_all_tags { "fewer" } else { "more…" }).frame(false)).clicked() {
             app.show_all_tags = !app.show_all_tags;
@@ -690,7 +710,7 @@ fn cards_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                     let meta = app.store.meta(&f.key);
                     let tags: Vec<&str> = meta.map(|m| m.tags.iter().map(String::as_str).collect()).unwrap_or_default();
                     let cat = meta.and_then(|m| m.category.as_deref());
-                    paint_card(
+                    let tag_rects = paint_card(
                         ui,
                         th,
                         rect,
@@ -719,6 +739,14 @@ fn cards_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                     }
                     let rel = files[i].rel.clone();
                     resp.context_menu(|ui| item_menu(app, ui, th, &rel));
+                    for (tr, t) in tag_rects {
+                        let tr_resp = ui.interact(tr, egui::Id::new(("card-tag", files[i].key.as_str(), t.as_str())), Sense::click());
+                        if tr_resp.clicked() {
+                            app.filters.tag = if app.filters.tag.as_deref() == Some(t.as_str()) { None } else { Some(t.clone()) };
+                            app.dirty = true;
+                        }
+                        tr_resp.context_menu(|ui| tag_menu(app, ui, th, &t));
+                    }
                 }
             });
         }
@@ -757,7 +785,8 @@ fn text_job(text: &str, font: FontId, color: Color32, width: f32, rows: usize) -
     job
 }
 
-fn paint_card(ui: &mut Ui, th: &Theme, rect: Rect, resp: &egui::Response, c: CardData) {
+fn paint_card(ui: &mut Ui, th: &Theme, rect: Rect, resp: &egui::Response, c: CardData) -> Vec<(Rect, String)> {
+    let mut tag_rects: Vec<(Rect, String)> = Vec::new();
     let ctx = ui.ctx().clone();
     let cid = egui::Id::new(("card", c.f.key.as_str()));
     let fade = crate::anim::tween(&ctx, cid.with("fade"), if c.tag_active && !c.lit { 0.28 } else { 1.0 });
@@ -814,6 +843,7 @@ fn paint_card(ui: &mut Ui, th: &Theme, rect: Rect, resp: &egui::Response, c: Car
         let tr = Rect::from_min_size(pos2(tx, ty), vec2(tw, 20.0));
         p.rect_filled(tr, 5.0, col(alpha(tc, if th.dark { 0.16 } else { 0.14 })));
         p.galley(pos2(tx + 7.0, ty + 3.0), g, tc);
+        tag_rects.push((tr, t.to_string()));
         tx += tw + 5.0;
     }
     if c.broken > 0 {
@@ -830,6 +860,7 @@ fn paint_card(ui: &mut Ui, th: &Theme, rect: Rect, resp: &egui::Response, c: Car
     p.rect_filled(Rect::from_min_size(pos2(x0, by + 5.0), vec2((bar_w * c.norm_size).max(4.0), 4.0)), 2.0, col(c.cat_color));
     p.text(pos2(x0 + bar_w + 10.0, by + 7.0), Align2::LEFT_CENTER, human_size(c.f.size), FontId::monospace(11.0), col(th.muted));
     p.text(pos2(rect.right() - 14.0, by + 7.0), Align2::RIGHT_CENTER, format!("→{} ←{}", c.out, c.inn), FontId::monospace(11.0), col(th.muted));
+    tag_rects
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -905,9 +936,11 @@ fn detail(app: &mut App, ui: &mut Ui, th: &Theme) {
             ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
             for t in &mine {
                 let active = app.filters.tag.as_deref() == Some(t.as_str());
-                if chip(ui, th, &format!("#{t}"), active, Some(tag_color(&app.store, t))).clicked() {
+                let cr = chip(ui, th, &format!("#{t}"), active, Some(tag_color(&app.store, t)));
+                if cr.clicked() {
                     light = Some(t.clone());
                 }
+                cr.context_menu(|ui| tag_menu(app, ui, th, t));
                 if ui.add(Button::new(RichText::new("×").color(th.muted)).frame(false).min_size(vec2(18.0, 32.0))).on_hover_text("Remove tag").clicked() {
                     remove = Some(t.clone());
                 }

@@ -257,6 +257,14 @@ impl Anim {
             let from = self.from_nodes.get(id).or_else(|| aliases.get(id).and_then(|o| self.from_nodes.get(o))).copied();
             node_from.push(from);
         }
+        // Everything is blended in units of the scene's extent: on screen the scene is scaled by its extent,
+        // so this makes each point and cloud travel in a straight line from where it was to where it ends up
+        // (blending raw scene units would make the whole picture swell and shrink while it moves).
+        let fe = self.from_extent.max(1e-3);
+        let te = target.extent.max(1e-3);
+        let ext = (self.from_extent + (target.extent - self.from_extent) * k).max(1.0);
+        let nl3 = |f: V3, t: V3| -> V3 { std::array::from_fn(|a| (f[a] / fe * (1.0 - k) + t[a] / te * k) * ext) };
+        let nl1 = |f: f32, t: f32| -> f32 { (f / fe * (1.0 - k) + t / te * k) * ext };
         let gcount = target.centers.len();
         let mut centers = Vec::with_capacity(gcount);
         let mut radii = Vec::with_capacity(gcount);
@@ -274,21 +282,24 @@ impl Anim {
                 Some((c, 0.0, c, 0.0))
             });
             let (fc, fr, foc, for_) = from.unwrap_or((tc, 0.0, toc, 0.0));
-            centers.push(lerp(fc, tc, k));
-            radii.push((fr + (tr - fr) * k).max(0.0));
-            own.push((lerp(foc, toc, k), (for_ + (tor - for_) * k).max(0.0)));
+            centers.push(nl3(fc, tc));
+            radii.push(nl1(fr, tr).max(0.0));
+            own.push((nl3(foc, toc), nl1(for_, tor).max(0.0)));
         }
         for i in 0..n {
             let to = target.node_pos[i];
-            let from = node_from[i].unwrap_or_else(|| {
-                // nowhere to come from: start in the middle of its (current) cloud
-                let g = group_of.get(i).copied().unwrap_or(0);
-                own.get(g).map(|o| o.0).unwrap_or(to)
-            });
-            node_pos.push(lerp(from, to, k));
+            match node_from[i] {
+                Some(from) => node_pos.push(nl3(from, to)),
+                None => {
+                    // nowhere to come from: start in the middle of its (current) cloud
+                    let g = group_of.get(i).copied().unwrap_or(0);
+                    let from = own.get(g).map(|o| o.0).unwrap_or(to);
+                    let to_now: V3 = std::array::from_fn(|a| to[a] / te * ext);
+                    node_pos.push(lerp(from, to_now, k));
+                }
+            }
         }
-        let extent = self.from_extent + (target.extent - self.from_extent) * k;
-        let l = Arc::new(Layout { centers, radii, own, node_pos, extent: extent.max(1.0) });
+        let l = Arc::new(Layout { centers, radii, own, node_pos, extent: ext });
         self.shown = Some(l.clone());
         l
     }

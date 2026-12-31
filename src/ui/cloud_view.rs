@@ -159,10 +159,11 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     let pts: Vec<Projected> = lay.node_pos.iter().map(|&p| pr.project(p)).collect();
     let gpts: Vec<Projected> = lay.centers.iter().map(|&p| pr.project(p)).collect();
     // point size is fixed on screen: the same at every zoom and angle
+    let point_scale = app.cfg.point_scale.clamp(0.3, 6.0);
     let node_r = |i: usize| -> f32 {
         let norm = (files[i].size as f32 + 1.0).ln() / (d.max_size as f32 + 1.0).ln();
         // the same size at every zoom and angle: zooming in only spreads the points apart
-        3.4 + 6.4 * norm
+        (3.4 + 6.4 * norm) * point_scale
     };
     let store_has = |prefix: &str| app.store.colors.keys().any(|k| k.starts_with(prefix));
     let has_link_colors = store_has("link:");
@@ -599,8 +600,27 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         ui.ctx().request_repaint();
     }
 
+    // info only appears once the pointer has rested on the same thing for a while
+    let hover_ready = {
+        let key = match hit {
+            Hit::Node(i) => format!("n{}", files[i].key),
+            Hit::Link(l) => format!("l{l}"),
+            Hit::Group(g) => format!("g{g}"),
+            Hit::Ghost(a, b) => format!("x{a}-{b}"),
+            Hit::None => String::new(),
+        };
+        let hid = egui::Id::new("cloud-hover-since");
+        let (prev, t0): (String, f64) = ui.ctx().data(|d| d.get_temp(hid)).unwrap_or_default();
+        let t0 = if prev == key { t0 } else { now };
+        ui.ctx().data_mut(|d| d.insert_temp(hid, (key, t0)));
+        let ready = hit != Hit::None && now - t0 >= app.cfg.hover_delay as f64;
+        if hit != Hit::None && !ready {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        ready
+    };
     // hover: the name above the point, its category above that, its tags in a ring around it; all the same size
-    if let Hit::Node(i) = hit {
+    if let (true, Hit::Node(i)) = (hover_ready, hit) {
         let c = pts[i].xy();
         let r0 = node_r(i);
         let bg = if th.dark { rgb(0x1a2023) } else { rgb(0xffffff) };
@@ -705,7 +725,7 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     }
 
     // tooltip
-    if hit != Hit::None && !matches!(hit, Hit::Node(_)) && !resp.dragged() && !dragging {
+    if hover_ready && !matches!(hit, Hit::Node(_)) && !resp.dragged() && !dragging {
         if let Some(pt) = ui.input(|i| i.pointer.hover_pos()) {
             let mut pos = pt + vec2(18.0, 18.0);
             if pos.x + 280.0 > rect.right() {

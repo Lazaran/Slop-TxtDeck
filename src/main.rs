@@ -87,6 +87,10 @@ pub struct Config {
     pub group_by: GroupBy,
     pub sort_key: SortKey,
     pub sort_desc: bool,
+    /// How big the points in the cloud are (1 = the smallest size we used to draw).
+    pub point_scale: f32,
+    /// Seconds the pointer must rest on something in the cloud before its info appears.
+    pub hover_delay: f32,
 }
 
 impl Default for Config {
@@ -111,6 +115,8 @@ impl Default for Config {
             group_by: GroupBy::Folder,
             sort_key: SortKey::Modified,
             sort_desc: true,
+            point_scale: 2.0,
+            hover_delay: 2.0,
         }
     }
 }
@@ -571,6 +577,7 @@ pub enum RenameKind {
     File,
     Folder,
     Category,
+    Tag,
 }
 
 pub enum Dialog {
@@ -609,7 +616,12 @@ pub struct App {
     pub dock_cmds: Vec<ui::DockCmd>,
     pub win_list: Vec<(u64, String)>,
     pub next_win: u64,
-    pub tab_drag_last: Option<egui::Pos2>,
+    /// A tab being dragged: which, from which window (0 = main), where the pointer is on the screen.
+    pub tab_drag: Option<(ui::Tab, u64, egui::Pos2)>,
+    /// Every window's content area in screen coordinates (0 = main).
+    pub win_rects: Vec<(u64, egui::Rect)>,
+    /// The window that has the keyboard focus (dialogs open there).
+    pub focus_win: u64,
     pub anim: anim::Anim,
     /// new key -> old key for files that were just moved (so they glide from where they were)
     pub key_alias: HashMap<String, String>,
@@ -648,6 +660,9 @@ pub struct App {
     pub cloud_drag: Option<DragKind>,
     pub press_hit: Option<DragKind>,
     pub drag_ended: bool,
+    /// List view: (is a folder, rel path / folder path) pressed with the left button, and the one being carried.
+    pub list_press: Option<(bool, String)>,
+    pub list_drag: Option<(bool, String)>,
     pub ctx: egui::Context,
 }
 
@@ -687,7 +702,9 @@ impl App {
             dock_cmds: Vec::new(),
             win_list: Vec::new(),
             next_win: 0,
-            tab_drag_last: None,
+            tab_drag: None,
+            win_rects: Vec::new(),
+            focus_win: 0,
             anim: anim::Anim::default(),
             key_alias: HashMap::new(),
             drop_from: None,
@@ -723,6 +740,8 @@ impl App {
             cloud_drag: None,
             press_hit: None,
             drag_ended: false,
+            list_press: None,
+            list_drag: None,
             ctx: cc.egui_ctx.clone(),
         };
         if let Some(p) = start {
@@ -1176,6 +1195,45 @@ impl App {
         Ok(())
     }
 
+    /// Rename a tag everywhere (naming it after an existing tag merges them).
+    pub fn rename_tag(&mut self, old: &str, new_name: &str) -> Result<(), String> {
+        let n = model::clean_tag(new_name);
+        if n.is_empty() {
+            return Err("Type a name first.".into());
+        }
+        if n == old {
+            return Ok(());
+        }
+        self.checkpoint(&format!("rename tag #{old} to #{n}"), &[]);
+        self.store.rename_tag(old, &n);
+        if self.filters.tag.as_deref() == Some(old) {
+            self.filters.tag = Some(n.clone());
+        }
+        self.mark_store_changed();
+        self.status = format!("Renamed tag #{old} to #{n}");
+        Ok(())
+    }
+
+    pub fn delete_tag(&mut self, tag: &str) {
+        self.checkpoint(&format!("delete tag #{tag}"), &[]);
+        self.store.delete_tag(tag);
+        if self.filters.tag.as_deref() == Some(tag) {
+            self.filters.tag = None;
+        }
+        self.mark_store_changed();
+        self.status = format!("Deleted tag #{tag}. Ctrl+Z brings it back.");
+    }
+
+    pub fn delete_category(&mut self, path: &str) {
+        self.checkpoint(&format!("delete category {path}"), &[]);
+        self.store.delete_category(path);
+        if self.filters.category.as_deref().is_some_and(|c| c == path || c.starts_with(&format!("{path}/"))) {
+            self.filters.category = None;
+        }
+        self.mark_store_changed();
+        self.status = format!("Deleted category {path}. Ctrl+Z brings it back.");
+    }
+
     /// Rename a category (its sub-categories, files and color follow).
     pub fn rename_category_to(&mut self, path: &str, new_name: &str) -> Result<(), String> {
         let n = new_name.trim().replace('/', "-");
@@ -1188,9 +1246,7 @@ impl App {
         }
         let parent = path.rsplit_once('/').map(|x| x.0).unwrap_or("");
         let new_path = if parent.is_empty() { n.clone() } else { format!("{parent}/{n}") };
-        if self.store.category_paths().iter().any(|c| c.eq_ignore_ascii_case(&new_path)) {
-            return Err(format!("A category called “{n}” already exists there."));
-        }
+        // naming it after an existing category merges the two
         self.checkpoint(&format!("rename category {old_name} to {n}"), &[]);
         self.store.rename_category(path, &new_path);
         self.mark_store_changed();

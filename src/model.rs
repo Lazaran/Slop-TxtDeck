@@ -475,6 +475,62 @@ impl Store {
         self.prune_empty();
     }
 
+    /// Rename a tag everywhere; naming it after a tag that already exists merges the two.
+    pub fn rename_tag(&mut self, from: &str, to: &str) {
+        let to = clean_tag(to);
+        if to.is_empty() || to == from {
+            return;
+        }
+        for m in self.files.values_mut() {
+            if m.tags.remove(from) {
+                m.tags.insert(to.clone());
+            }
+        }
+        if let Some(c) = self.colors.remove(&format!("tag:{from}")) {
+            self.colors.entry(format!("tag:{to}")).or_insert(c);
+        }
+    }
+
+    /// Take a tag off every file.
+    pub fn delete_tag(&mut self, tag: &str) {
+        for m in self.files.values_mut() {
+            m.tags.remove(tag);
+        }
+        self.colors.remove(&format!("tag:{tag}"));
+        self.prune_empty();
+    }
+
+    /// Remove a category: its files become uncategorized and its sub-categories move up one level.
+    pub fn delete_category(&mut self, path: &str) {
+        let parent = path.rsplit_once('/').map(|x| x.0).unwrap_or("").to_string();
+        let map = |c: &str| -> Option<String> {
+            let rest = c.strip_prefix(&format!("{path}/"))?;
+            Some(if parent.is_empty() { rest.to_string() } else { format!("{parent}/{rest}") })
+        };
+        let old: Vec<String> = self.categories.clone();
+        for c in &old {
+            if let Some(n) = map(c) {
+                self.add_category(&n);
+            }
+        }
+        self.categories.retain(|c| c != path && map(c).is_none());
+        for m in self.files.values_mut() {
+            match m.category.as_deref() {
+                Some(c) if c == path => m.category = None,
+                Some(c) => {
+                    if let Some(n) = map(c) {
+                        m.category = Some(n);
+                    }
+                }
+                None => {}
+            }
+        }
+        let moved: Vec<(String, u32)> = self.colors.iter().filter_map(|(k, v)| k.strip_prefix("cat:").and_then(map).map(|n| (format!("cat:{n}"), *v))).collect();
+        self.colors.retain(|k, _| !k.strip_prefix("cat:").is_some_and(|c| c == path || map(c).is_some()));
+        self.colors.extend(moved);
+        self.prune_empty();
+    }
+
     pub fn set_category(&mut self, rel: &str, cat: Option<String>) {
         if let Some(c) = &cat {
             self.add_category(c);
@@ -1018,6 +1074,30 @@ mod tests {
         let r = rewrite_links(t, &mut |x| (x.eq_ignore_ascii_case("old")).then(|| "New name".to_string())).unwrap();
         assert_eq!(r, "[[New name]] and [[ New name |shown]] and [[New name#Top]] and [[Other]] and [[a\nb]]");
         assert!(rewrite_links("[[Other]]", &mut |_| None).is_none());
+    }
+
+    #[test]
+    fn tags_and_categories_can_be_renamed_merged_and_deleted() {
+        let mut s = Store::default();
+        s.add_tag("a.txt", "red");
+        s.add_tag("b.txt", "blue");
+        s.add_tag("b.txt", "red");
+        s.set_color("tag:red", Some(0xff0000));
+        s.rename_tag("red", "blue");
+        assert_eq!(s.meta("a.txt").unwrap().tags.iter().collect::<Vec<_>>(), vec!["blue"]);
+        assert_eq!(s.meta("b.txt").unwrap().tags.len(), 1);
+        assert_eq!(s.color("tag:blue"), Some(0xff0000));
+        s.delete_tag("blue");
+        assert!(s.meta("a.txt").is_none() && s.color("tag:blue").is_none());
+
+        s.set_category("a.txt", Some("Work/Reports/Q1".into()));
+        s.set_category("b.txt", Some("Work/Reports".into()));
+        s.set_color("cat:Work/Reports/Q1", Some(0x00ff00));
+        s.delete_category("Work/Reports");
+        assert_eq!(s.meta("a.txt").unwrap().category.as_deref(), Some("Work/Q1"));
+        assert!(s.meta("b.txt").is_none());
+        assert_eq!(s.color("cat:Work/Q1"), Some(0x00ff00));
+        assert!(!s.category_paths().iter().any(|c| c == "Work/Reports" || c == "Work/Reports/Q1"));
     }
 
     #[test]
