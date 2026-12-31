@@ -270,7 +270,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context, th: &Theme) {
                     sl(ui, "Tag shimmer strength", &mut cur.shimmer, 2.0);
                     sl(ui, "Tag shimmer speed", &mut cur.shimmer_speed, 3.0);
                     sl(ui, "Cloud sphere opacity", &mut cur.sphere, 2.5);
-                    sl(ui, "Star dust", &mut cur.dust, 3.0);
+                    sl(ui, "Sky: stars & galaxies", &mut cur.dust, 3.0);
                     sl(ui, "Neon edges (panels, cloud)", &mut cur.neon, 1.0);
                     sl(ui, "Retro scan-lines", &mut cur.scanlines, 1.0);
                     ui.add_space(6.0);
@@ -330,7 +330,7 @@ pub fn draw(app: &mut App, ctx: &egui::Context, th: &Theme) {
                 }
                 ui.label(RichText::new("Edit > Undo can bring it back while TxtDeck is open.").size(12.0).color(th.muted));
                 ui.add_space(6.0);
-                ui.label(RichText::new(format!("Type {shown} to confirm")).size(12.5));
+                ui.label(RichText::new(format!("Type “{shown}” to confirm")).size(12.5));
                 let r = ui.add(egui::TextEdit::singleline(&mut typed).desired_width(f32::INFINITY));
                 if !r.has_focus() && !ui.memory(|m| m.data.get_temp::<bool>(egui::Id::new("typedel_focused")).unwrap_or(false)) {
                     r.request_focus();
@@ -380,6 +380,55 @@ pub fn draw(app: &mut App, ctx: &egui::Context, th: &Theme) {
             });
             if open && !done {
                 keep = Some(Dialog::ConfirmDelete { rel });
+            }
+        }
+        Dialog::ConfirmDeleteMany { rels } => {
+            let mut done = false;
+            let mut open = true;
+            egui::Window::new("Delete files").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(format!("Move {} files to the Recycle Bin?", rels.len()));
+                ui.label(RichText::new("One Ctrl+Z brings them all back while TxtDeck is open.").size(12.0).color(th.muted));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Delete").color(th.on_accent)).fill(th.danger)).clicked() {
+                        app.delete_files(&rels);
+                        done = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = true;
+                    }
+                });
+            });
+            if open && !done {
+                keep = Some(Dialog::ConfirmDeleteMany { rels });
+            }
+        }
+        Dialog::DeleteFolder { path } => {
+            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+            let files = app.files.iter().filter(|f| f.rel.starts_with(&format!("{path}/"))).count();
+            let subs = app.dirs.iter().filter(|d| d.starts_with(&format!("{path}/"))).count();
+            let parent = path.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_else(|| "the top folder".into());
+            let mut done = false;
+            let mut open = true;
+            egui::Window::new("Delete folder").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(format!("Delete the folder “{name}”?"));
+                ui.label(format!("Its {files} file(s) and {subs} subfolder(s) move up into {parent}. Names that clash are numbered, nothing is overwritten."));
+                ui.label(RichText::new("Ctrl+Z restores the folder and puts everything back.").size(12.0).color(th.muted));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Delete folder").color(th.on_accent)).fill(th.danger)).clicked() {
+                        app.delete_folder(&path);
+                        done = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = true;
+                    }
+                });
+            });
+            if open && !done {
+                keep = Some(Dialog::DeleteFolder { path });
             }
         }
         Dialog::Color { target, mut color, mut started } => {

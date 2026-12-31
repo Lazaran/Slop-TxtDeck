@@ -457,6 +457,11 @@ impl Projector {
         Projected { x: self.cx + v[0] * s * self.fit, y: self.cyy + v[1] * s * self.fit, z: v[2], s }
     }
 
+    /// A direction in world space as seen by the camera (view space: +z points at the viewer).
+    pub fn view_dir(&self, d: V3) -> V3 {
+        mv(&self.rot, d)
+    }
+
     /// Pixels per layout unit at the depth of `p`.
     pub fn px(&self, p: &Projected) -> f32 {
         p.s * self.fit

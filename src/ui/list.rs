@@ -34,7 +34,7 @@ pub fn date_str(secs: i64) -> String {
 fn build_rows(app: &App) -> Vec<Row> {
     let d = &app.derived;
     let files = &app.files;
-    let filtering = !app.filters.search.trim().is_empty() || app.filters.category.is_some();
+    let filtering = !app.filters.search.trim().is_empty() || !app.filters.categories.is_empty();
     // visible files per folder
     let mut per_folder: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
@@ -231,7 +231,8 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     let files = app.files.clone();
     let graph = app.graph.clone();
     let mut toggle: Option<String> = None;
-    let mut select: Option<(String, bool)> = None;
+    let mut select: Option<(String, bool, bool, bool)> = None;
+    let visible: Vec<String> = rows.iter().filter_map(|r| if let Row::File { idx, .. } = r { Some(files[*idx].rel.clone()) } else { None }).collect();
     let mut open_it = false;
     egui::ScrollArea::vertical().auto_shrink(false).show_viewport(ui, |ui, viewport| {
         let (full, _) = ui.allocate_exact_size(vec2(w, total.max(1.0)), Sense::hover());
@@ -285,13 +286,13 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                 }
                 Row::File { idx, depth } => {
                     let f = &files[*idx];
-                    let selected = app.selected.as_deref() == Some(f.rel.as_str());
+                    let selected = app.list_sel.contains(&f.rel) || (app.list_sel.is_empty() && app.selected.as_deref() == Some(f.rel.as_str()));
                     let sv = tween(&ctx, id.with("sel"), selected as i32 as f32);
                     let bg = rect.shrink2(vec2(0.0, 1.0));
                     p.rect_filled(bg, 6.0, super::alpha(th.muted, 0.1 * hv));
                     p.rect_filled(bg, 6.0, super::alpha(th.accent, 0.17 * sv));
                     let lit = d.lit[*idx];
-                    let fade = tween(&ctx, id.with("fade"), if app.filters.tag.is_some() && !lit { 0.3 } else { 1.0 });
+                    let fade = tween(&ctx, id.with("fade"), if !app.filters.tags.is_empty() && !lit { 0.3 } else { 1.0 });
                     let meta = app.store.meta(&f.key);
                     let x0 = rect.left() + 12.0 + *depth as f32 * 20.0 + 14.0;
                     let g = p.layout_no_wrap(f.stem.clone(), FontId::proportional(14.0), th.text.gamma_multiply(fade));
@@ -349,12 +350,24 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                     x += c_links;
                     p.text(pos2(x, rect.center().y), Align2::LEFT_CENTER, date_str(f.created), FontId::monospace(12.0), th.muted.gamma_multiply(fade));
                     if resp.clicked() || resp.double_clicked() {
-                        select = Some((f.rel.clone(), resp.double_clicked()));
+                        let m = ctx.input(|i| i.modifiers);
+                        select = Some((f.rel.clone(), resp.double_clicked(), m.command || m.ctrl, m.shift));
                     }
                     let rel = f.rel.clone();
+                    if resp.secondary_clicked() && !app.list_sel.contains(&rel) {
+                        app.list_sel.clear();
+                        app.list_sel.insert(rel.clone());
+                        app.list_anchor = Some(rel.clone());
+                    }
                     if !carrying {
                         resp.clone().context_menu(|ui| {
-                            super::item_menu(app, ui, th, &rel);
+                            if app.list_sel.len() > 1 && app.list_sel.contains(&rel) {
+                                let mut rels: Vec<String> = visible.iter().filter(|v| app.list_sel.contains(*v)).cloned().collect();
+                                rels.dedup();
+                                super::item_menu::batch_menu(app, ui, th, &rels);
+                            } else {
+                                super::item_menu(app, ui, th, &rel);
+                            }
                         });
                     }
                     let names = |v: &[usize]| if v.is_empty() { "none".to_string() } else { v.iter().take(8).map(|&j| files[j].stem.clone()).collect::<Vec<_>>().join(", ") };
@@ -367,7 +380,7 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         for (hit, t, hid) in tag_hits {
             let tr = ui.interact(hit, hid, Sense::click());
             if tr.clicked() {
-                app.filters.tag = if app.filters.tag.as_deref() == Some(t.as_str()) { None } else { Some(t.clone()) };
+                app.filters.toggle_tag(&t);
                 app.dirty = true;
             }
             tr.on_hover_cursor(egui::CursorIcon::PointingHand).context_menu(|ui| super::tag_menu(app, ui, th, &t));
@@ -397,7 +410,9 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                 }
                 if let Some(pt) = ptr {
                     let name = what.rsplit('/').next().unwrap_or(&what).trim_end_matches(".txt").to_string();
+                    let many = !is_folder && app.list_sel.len() > 1 && app.list_sel.contains(&what);
                     let label = match &verdict {
+                        Ok(()) if many => format!("Move {} files", app.list_sel.len()),
                         Ok(()) => format!("Move {name}"),
                         Err(why) => why.clone(),
                     };
@@ -412,6 +427,9 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                     if let (Ok(()), Some((_, t))) = (&verdict, &target) {
                         if is_folder {
                             app.move_cloud_as(&what, t, crate::GroupBy::Folder);
+                        } else if app.list_sel.len() > 1 && app.list_sel.contains(&what) {
+                            let rels: Vec<String> = visible.iter().filter(|v| app.list_sel.contains(*v)).cloned().collect();
+                            app.move_files_as(&rels, t, crate::GroupBy::Folder);
                         } else {
                             app.move_file_as(&what, t, crate::GroupBy::Folder);
                         }
@@ -476,9 +494,55 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         }
         app.sel_folder = Some(path);
     }
-    if let Some((rel, dbl)) = select {
-        app.selected = Some(rel);
-        open_it = dbl;
+    if let Some((rel, dbl, ctrl, shift)) = select {
+        if shift {
+            let anchor = app.list_anchor.clone().or_else(|| app.selected.clone()).unwrap_or_else(|| rel.clone());
+            let (a, b) = (visible.iter().position(|v| *v == anchor), visible.iter().position(|v| *v == rel));
+            if let (Some(a), Some(b)) = (a, b) {
+                if !ctrl {
+                    app.list_sel.clear();
+                }
+                for v in &visible[a.min(b)..=a.max(b)] {
+                    app.list_sel.insert(v.clone());
+                }
+            }
+            app.selected = Some(rel);
+        } else if ctrl {
+            if app.list_sel.is_empty() {
+                if let Some(s) = app.selected.clone() {
+                    app.list_sel.insert(s);
+                }
+            }
+            if !app.list_sel.remove(&rel) {
+                app.list_sel.insert(rel.clone());
+                app.selected = Some(rel.clone());
+            }
+            app.list_anchor = Some(rel);
+        } else {
+            app.list_sel.clear();
+            app.list_sel.insert(rel.clone());
+            app.list_anchor = Some(rel.clone());
+            app.selected = Some(rel);
+            open_it = dbl;
+        }
+    }
+    // file-explorer keys, while the pointer is over the list
+    if ui.rect_contains_pointer(ui.max_rect()) && !ctx.egui_wants_keyboard_input() && app.dialog.is_none() {
+        let (all, del, esc) = ctx.input(|i| (i.modifiers.command && i.key_pressed(egui::Key::A), i.key_pressed(egui::Key::Delete), i.key_pressed(egui::Key::Escape)));
+        if all {
+            app.list_sel = visible.iter().cloned().collect();
+        }
+        if esc {
+            app.list_sel.clear();
+        }
+        if del {
+            let rels: Vec<String> = if app.list_sel.is_empty() { app.selected.iter().cloned().collect() } else { visible.iter().filter(|v| app.list_sel.contains(*v)).cloned().collect() };
+            match rels.len() {
+                0 => {}
+                1 => app.dialog = Some(crate::Dialog::ConfirmDelete { rel: rels[0].clone() }),
+                _ => app.dialog = Some(crate::Dialog::ConfirmDeleteMany { rels }),
+            }
+        }
     }
     if open_it {
         let ctx = ui.ctx().clone();

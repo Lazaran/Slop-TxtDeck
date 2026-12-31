@@ -96,8 +96,12 @@ pub struct Config {
     pub sort_desc: bool,
     /// How big the points in the cloud are (1 = the smallest size we used to draw).
     pub point_scale: f32,
-    /// Seconds the pointer must rest on something in the cloud before its info appears.
-    pub hover_delay: f32,
+    /// Seconds the pointer must rest on a point before its name (and category) appears.
+    pub name_delay: f32,
+    /// ... before its tags appear.
+    pub tag_delay: f32,
+    /// ... on a cloud or link before its info menu appears.
+    pub cloud_delay: f32,
 }
 
 impl Config {
@@ -132,7 +136,9 @@ impl Default for Config {
             sort_key: SortKey::Modified,
             sort_desc: true,
             point_scale: 2.0,
-            hover_delay: 2.0,
+            name_delay: 0.25,
+            tag_delay: 0.25,
+            cloud_delay: 2.0,
         }
     }
 }
@@ -338,8 +344,33 @@ pub fn now_secs() -> i64 {
 pub struct Filters {
     pub search: String,
     pub folder: Option<String>,
-    pub category: Option<String>,
-    pub tag: Option<String>,
+    /// Selected categories: files in any of them show (empty = all).
+    pub categories: Vec<String>,
+    /// Selected tags: files with any of them light up (empty = none lit).
+    pub tags: Vec<String>,
+}
+
+impl Filters {
+    pub fn has_tag(&self, t: &str) -> bool {
+        self.tags.iter().any(|x| x == t)
+    }
+    pub fn has_category(&self, c: &str) -> bool {
+        self.categories.iter().any(|x| x == c)
+    }
+    pub fn toggle_tag(&mut self, t: &str) {
+        if let Some(p) = self.tags.iter().position(|x| x == t) {
+            self.tags.remove(p);
+        } else {
+            self.tags.push(t.to_string());
+        }
+    }
+    pub fn toggle_category(&mut self, c: &str) {
+        if let Some(p) = self.categories.iter().position(|x| x == c) {
+            self.categories.remove(p);
+        } else {
+            self.categories.push(c.to_string());
+        }
+    }
 }
 
 /// A file is in category `c` when its category is `c` or anything below it.
@@ -392,12 +423,9 @@ pub fn derive(
             Some(fo) => x.folder == *fo || x.folder.starts_with(&format!("{fo}/")),
             None => true,
         };
-        let cat_ok = match &f.category {
-            Some(c) => category_matches(meta.and_then(|m| m.category.as_deref()), c),
-            None => true,
-        };
-        if let Some(t) = &f.tag {
-            lit[i] = meta.map(|m| m.tags.contains(t)).unwrap_or(false);
+        let cat_ok = f.categories.is_empty() || f.categories.iter().any(|c| category_matches(meta.and_then(|m| m.category.as_deref()), c));
+        if !f.tags.is_empty() {
+            lit[i] = meta.map(|m| f.tags.iter().any(|t| m.tags.contains(t))).unwrap_or(false);
         }
         let search_ok = terms.is_empty() || {
             let mut hay = x.name.to_lowercase();
@@ -612,6 +640,8 @@ pub enum Dialog {
     Themes { msg: String, import_path: String },
     TypeToDelete { kind: RenameKind, target: String, typed: String },
     ConfirmDelete { rel: String },
+    ConfirmDeleteMany { rels: Vec<String> },
+    DeleteFolder { path: String },
     Interp,
 }
 
@@ -690,6 +720,9 @@ pub struct App {
     /// List view: (is a folder, rel path / folder path) pressed with the left button, and the one being carried.
     pub list_press: Option<(bool, String)>,
     pub list_drag: Option<(bool, String)>,
+    /// List view multi-selection (relative paths of files) and the anchor for shift-click ranges.
+    pub list_sel: HashSet<String>,
+    pub list_anchor: Option<String>,
     pub ctx: egui::Context,
 }
 
@@ -770,6 +803,8 @@ impl App {
             drag_ended: false,
             list_press: None,
             list_drag: None,
+            list_sel: HashSet::new(),
+            list_anchor: None,
             ctx: cc.egui_ctx.clone(),
         };
         if let Some(p) = start {
@@ -1243,9 +1278,12 @@ impl App {
         }
         self.checkpoint(&format!("rename tag #{old} to #{n}"), &[]);
         self.store.rename_tag(old, &n);
-        if self.filters.tag.as_deref() == Some(old) {
-            self.filters.tag = Some(n.clone());
+        for t in self.filters.tags.iter_mut() {
+            if t == old {
+                *t = n.clone();
+            }
         }
+        self.filters.tags.dedup();
         self.mark_store_changed();
         self.status = format!("Renamed tag #{old} to #{n}");
         Ok(())
@@ -1254,9 +1292,7 @@ impl App {
     pub fn delete_tag(&mut self, tag: &str) {
         self.checkpoint(&format!("delete tag #{tag}"), &[]);
         self.store.delete_tag(tag);
-        if self.filters.tag.as_deref() == Some(tag) {
-            self.filters.tag = None;
-        }
+        self.filters.tags.retain(|t| t != tag);
         self.mark_store_changed();
         self.status = format!("Deleted tag #{tag}. Ctrl+Z brings it back.");
     }
@@ -1264,9 +1300,7 @@ impl App {
     pub fn delete_category(&mut self, path: &str) {
         self.checkpoint(&format!("delete category {path}"), &[]);
         self.store.delete_category(path);
-        if self.filters.category.as_deref().is_some_and(|c| c == path || c.starts_with(&format!("{path}/"))) {
-            self.filters.category = None;
-        }
+        self.filters.categories.retain(|c| !(c == path || c.starts_with(&format!("{path}/"))));
         self.mark_store_changed();
         self.status = format!("Deleted category {path}. Ctrl+Z brings it back.");
     }
@@ -1294,7 +1328,7 @@ impl App {
                 s.strip_prefix(&format!("{path}/")).map(|r| format!("{new_path}/{r}"))
             }
         };
-        self.filters.category = self.filters.category.as_ref().map(|c| remap(c).unwrap_or_else(|| c.clone()));
+        self.filters.categories = self.filters.categories.iter().map(|c| remap(c).unwrap_or_else(|| c.clone())).collect();
         self.status = format!("Renamed category {old_name} to {n}");
         Ok(())
     }
@@ -1426,9 +1460,7 @@ impl App {
                 self.checkpoint(&format!("move category {name}"), &[]);
                 self.store.rename_category(path, &new);
                 self.mark_store_changed();
-                if self.filters.category.as_deref() == Some(path) {
-                    self.filters.category = None;
-                }
+                self.filters.categories.retain(|c| c != path);
                 self.status = format!("Moved category {name} into {}", if target.is_empty() { "the top level" } else { target });
             }
             GroupBy::Folder => {
@@ -1465,6 +1497,119 @@ impl App {
                         self.status = format!("Could not move {name}: {e}");
                     }
                 }
+            }
+        }
+    }
+
+    /// Fold the undo steps made since `from` into one, so a batch is undone in a single Ctrl+Z.
+    pub fn merge_undo_since(&mut self, from: usize, label: &str) {
+        if self.undo.len() > from + 1 {
+            let extra: Vec<Snap> = self.undo.split_off(from + 1);
+            let first = &mut self.undo[from];
+            for e in extra {
+                first.moves.extend(e.moves);
+                first.dirs.extend(e.dirs);
+                first.files.extend(e.files);
+            }
+        }
+        if let Some(f) = self.undo.get_mut(from) {
+            f.label = label.to_string();
+        }
+    }
+
+    pub fn move_files_as(&mut self, rels: &[String], target: &str, mode: GroupBy) {
+        let before = self.undo.len();
+        for r in rels {
+            self.move_file_as(r, target, mode);
+        }
+        self.merge_undo_since(before, &format!("move {} files", rels.len()));
+        self.list_sel.clear();
+        self.status = format!("Moved {} files to {}", rels.len(), if target.is_empty() { "(root)" } else { target });
+    }
+
+    pub fn delete_files(&mut self, rels: &[String]) {
+        let before = self.undo.len();
+        for r in rels {
+            self.delete_file(r);
+        }
+        self.merge_undo_since(before, &format!("delete {} files", rels.len()));
+        self.list_sel.clear();
+        self.status = format!("Moved {} files to the Recycle Bin. Ctrl+Z brings them back.", rels.len());
+    }
+
+    /// Delete a folder; everything inside moves up into its parent folder (names that clash get a number).
+    pub fn delete_folder(&mut self, path: &str) {
+        let abs = self.mounts.abs_of(path);
+        let Some(parent) = abs.parent().map(Path::to_path_buf) else { return };
+        if self.mounts.is_base(path) || self.mounts.key_of(&parent).is_none() {
+            self.status = "That is a connected folder: remove it from the Folders panel instead.".into();
+            return;
+        }
+        let entries: Vec<PathBuf> = match std::fs::read_dir(&abs) {
+            Ok(rd) => rd.filter_map(|e| e.ok().map(|e| e.path())).collect(),
+            Err(e) => {
+                self.status = format!("Could not read the folder: {e}");
+                return;
+            }
+        };
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        self.checkpoint(&format!("delete folder {name}"), &[]);
+        for from in entries {
+            let Some(fname) = from.file_name().map(|n| n.to_os_string()) else { continue };
+            let mut to = parent.join(&fname);
+            if to.exists() {
+                let (stem, ext) = if from.is_dir() {
+                    (fname.to_string_lossy().to_string(), String::new())
+                } else {
+                    let p = Path::new(&fname);
+                    (p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default())
+                };
+                let mut n = 2;
+                loop {
+                    to = parent.join(format!("{stem} ({n}){ext}"));
+                    if !to.exists() {
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            let (Some(ok), Some(nk)) = (self.mounts.key_of(&from), self.mounts.key_of(&to)) else { continue };
+            if let Err(e) = model::move_path(&from, &to) {
+                self.status = format!("Stopped: could not move {}: {e}", fname.to_string_lossy());
+                self.rescan();
+                return;
+            }
+            for f in self.files.iter().filter(|f| f.abs == from || f.abs.starts_with(&from)) {
+                if let Ok(rest) = f.abs.strip_prefix(&from) {
+                    if let Some(k) = self.mounts.key_of(&to.join(rest)) {
+                        self.key_alias.insert(k, f.key.clone());
+                    }
+                }
+            }
+            self.store.rekey(&ok, &nk);
+            if from.is_dir() {
+                if let (Some(or), Some(nr)) = (self.mounts.rel_of(&from), self.mounts.rel_of(&to)) {
+                    self.store.rekey_folder(&or, &nr);
+                }
+            }
+            self.note_move(from, to);
+        }
+        match std::fs::remove_dir(&abs) {
+            Ok(()) => {
+                if let Some(s) = self.undo.last_mut() {
+                    s.dirs.push((abs, true));
+                }
+                self.store.set_color(&format!("folder:{path}"), None);
+                self.filters.folder = None;
+                self.sel_folder = None;
+                self.mark_store_changed();
+                self.rescan();
+                self.status = format!("Deleted folder {name}; its contents moved up. Ctrl+Z brings it back.");
+            }
+            Err(e) => {
+                self.mark_store_changed();
+                self.rescan();
+                self.status = format!("Moved the contents but could not remove the folder: {e}");
             }
         }
     }
@@ -1522,6 +1667,19 @@ impl eframe::App for App {
         if std::env::var("TXTDECK_SHOT_DIALOG").as_deref() == Ok("interp") && self.dialog.is_none() && !self.shot_dialog_done {
             self.shot_dialog_done = true;
             self.dialog = Some(Dialog::Interp);
+        }
+        #[cfg(debug_assertions)]
+        if let Ok(path) = std::env::var("TXTDECK_TEST_DELETE_FOLDER") {
+            if !self.files.is_empty() && !self.shot_dialog_done {
+                self.shot_dialog_done = true;
+                self.delete_folder(&path);
+                log::info!("TEST delete_folder: {}", self.status);
+                eprintln!("TEST delete_folder: {}", self.status);
+                if std::env::var("TXTDECK_TEST_UNDO").is_ok() {
+                    self.undo();
+                    eprintln!("TEST undo: {}", self.status);
+                }
+            }
         }
         #[cfg(debug_assertions)]
         if !self.shot_dialog_done && self.dialog.is_none() {
@@ -1638,4 +1796,22 @@ fn main() -> eframe::Result {
 
 pub fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn filters_select_several_tags_and_categories() {
+        let mut f = Filters::default();
+        f.toggle_tag("a");
+        f.toggle_tag("b");
+        f.toggle_category("Work");
+        f.toggle_category("Home");
+        assert!(f.has_tag("a") && f.has_tag("b") && f.has_category("Work") && f.has_category("Home"));
+        f.toggle_tag("a");
+        f.toggle_category("Work");
+        assert!(!f.has_tag("a") && f.has_tag("b") && !f.has_category("Work") && f.has_category("Home"));
+    }
 }

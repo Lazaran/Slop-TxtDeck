@@ -14,6 +14,7 @@ mod dock;
 pub use list::ListAnim;
 mod item_menu;
 mod manager;
+mod orb;
 pub use item_menu::{item_menu, tag_menu};
 pub use dock::{default_dock, windows_from_cfg, Cmd as DockCmd, Tab, Win, WinCfg};
 mod dialogs;
@@ -450,7 +451,7 @@ fn shortcuts(app: &mut App, ctx: &egui::Context) {
         app.open_selected(ctx);
     }
     if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        app.filters.tag = None;
+        app.filters.tags.clear();
         app.filters.search.clear();
         app.dirty = true;
     }
@@ -594,6 +595,17 @@ pub fn folder_menu(app: &mut App, ui: &mut Ui, path: &str) {
         app.dialog = Some(Dialog::Rename { kind: crate::RenameKind::Folder, target: path.to_string(), name, error: String::new() });
         ui.close();
     }
+    if !app.mounts.is_base(path) {
+        ui.separator();
+        if ui.button(RichText::new("Delete folder…").color(th_danger(ui))).clicked() {
+            app.dialog = Some(Dialog::DeleteFolder { path: path.to_string() });
+            ui.close();
+        }
+    }
+}
+
+fn th_danger(ui: &Ui) -> Color32 {
+    if ui.visuals().dark_mode { rgb(0xff8a7a) } else { rgb(0xb3321f) }
 }
 
 /// Right-click menu of a file (list, cloud).
@@ -649,24 +661,24 @@ fn filter_chips(app: &mut App, ui: &mut Ui, th: &Theme) {
     let d = app.derived.clone();
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-        if chip(ui, th, "All", app.filters.category.is_none(), None).clicked() {
-            app.filters.category = None;
+        if chip(ui, th, "All", app.filters.categories.is_empty(), None).clicked() {
+            app.filters.categories.clear();
             app.dirty = true;
         }
-        let active = app.filters.category.clone();
+        let active = app.filters.categories.clone();
         for (i, c) in d.cats.iter().enumerate() {
             // top-level categories always; sub-categories while their parent is chosen
             let show = match c.rsplit_once('/') {
                 None => true,
-                Some((parent, _)) => active.as_deref().is_some_and(|a| a == parent || a.starts_with(&format!("{parent}/"))),
+                Some((parent, _)) => active.iter().any(|a| a == parent || a.starts_with(&format!("{parent}/"))),
             };
             if !show {
                 continue;
             }
             let label = c.rsplit('/').next().unwrap_or(c);
-            let on = active.as_deref() == Some(c.as_str());
+            let on = active.iter().any(|a| a == c);
             if chip(ui, th, label, on, Some(cat_color(th, &d, Some(i)))).clicked() {
-                app.filters.category = if on { None } else { Some(c.clone()) };
+                app.filters.toggle_category(c);
                 app.dirty = true;
             }
         }
@@ -676,13 +688,13 @@ fn filter_chips(app: &mut App, ui: &mut Ui, th: &Theme) {
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        ui.label(RichText::new("Light up a tag").size(12.0).color(th.muted));
+        ui.label(RichText::new("Light up tags").size(12.0).color(th.muted));
         let limit = if app.show_all_tags { usize::MAX } else { 16 };
         for (t, n) in d.tags.iter().take(limit) {
-            let active = app.filters.tag.as_deref() == Some(t.as_str());
+            let active = app.filters.has_tag(t);
             let resp = chip(ui, th, &format!("#{t}  {n}"), active, Some(tag_color(&app.store, t)));
             if resp.clicked() {
-                app.filters.tag = if active { None } else { Some(t.clone()) };
+                app.filters.toggle_tag(t);
                 app.dirty = true;
             }
             resp.context_menu(|ui| tag_menu(app, ui, th, t));
@@ -690,8 +702,8 @@ fn filter_chips(app: &mut App, ui: &mut Ui, th: &Theme) {
         if d.tags.len() > 16 && ui.add(Button::new(if app.show_all_tags { "fewer" } else { "more…" }).frame(false)).clicked() {
             app.show_all_tags = !app.show_all_tags;
         }
-        if app.filters.tag.is_some() && ui.add(Button::new(RichText::new("Clear").color(th.accent)).frame(false)).clicked() {
-            app.filters.tag = None;
+        if !app.filters.tags.is_empty() && ui.add(Button::new(RichText::new("Clear").color(th.accent)).frame(false)).clicked() {
+            app.filters.tags.clear();
             app.dirty = true;
         }
     });
@@ -752,7 +764,7 @@ fn cards_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                             cat_color: cat_color(th, &d, d.cat_of[i]),
                             selected,
                             lit: d.lit[i],
-                            tag_active: app.filters.tag.is_some(),
+                            tag_active: !app.filters.tags.is_empty(),
                             out: graph.out[i].len(),
                             inn: graph.inn[i].len(),
                             broken: graph.broken[i].len(),
@@ -771,7 +783,7 @@ fn cards_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                     for (tr, t) in tag_rects {
                         let tr_resp = ui.interact(tr, egui::Id::new(("card-tag", files[i].key.as_str(), t.as_str())), Sense::click());
                         if tr_resp.clicked() {
-                            app.filters.tag = if app.filters.tag.as_deref() == Some(t.as_str()) { None } else { Some(t.clone()) };
+                            app.filters.toggle_tag(&t);
                             app.dirty = true;
                         }
                         tr_resp.context_menu(|ui| tag_menu(app, ui, th, &t));
@@ -964,7 +976,7 @@ fn detail(app: &mut App, ui: &mut Ui, th: &Theme) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
             for t in &mine {
-                let active = app.filters.tag.as_deref() == Some(t.as_str());
+                let active = app.filters.has_tag(t);
                 let cr = chip(ui, th, &format!("#{t}"), active, Some(tag_color(&app.store, t)));
                 if cr.clicked() {
                     light = Some(t.clone());
@@ -1013,7 +1025,7 @@ fn detail(app: &mut App, ui: &mut Ui, th: &Theme) {
             app.mark_store_changed();
         }
         if let Some(t) = light {
-            app.filters.tag = if app.filters.tag.as_deref() == Some(t.as_str()) { None } else { Some(t) };
+            app.filters.toggle_tag(&t);
             app.dirty = true;
         }
 

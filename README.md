@@ -86,3 +86,14 @@ beside the .exe when that folder is writable). Send that file along with a descr
 - **Star dust** drifts through the cloud space (amount set per theme).
 - **Themes:** Preferences > Theme lists Classic, Classic Light, Neon Retro and your own; "Theme manager…" edits every color and the cloud look (glow, shimmer strength/speed, sphere opacity, star dust, neon edges, scan-lines), with Save, Duplicate, Delete, Export/Import (.json files in the `themes` folder beside the settings file, or drop a file onto the manager), and "Save current style as default theme" / "Reset to default theme".
 - **Tags & categories manager:** painted pencil, cross and plus icons; deleting a tag or category asks you to type its name first.
+
+## Round 8
+
+- Delete confirmations read: Type "name" to confirm.
+- **Clouds** are now shaded, fuzzy glass balls: denser in the middle, a glowing soft rim, no hard outline, and a light fixed in the world, so the highlight slides across as you rotate. Three faint rings turn with each cloud so it reads as a ball. Same in every theme.
+- **Skybox** replaces the star dust: far-away stars, a faint band of galaxy light and a few galaxy clusters that only rotate with the view (no zoom or pan parallax), so they never hide a point or cloud. Theme slider: "Sky: stars & galaxies".
+- **Search & filters:** click several categories and several tags. Categories: files in any selected category show. Tags: files with any selected tag light up.
+- **Hover delays:** separate sliders under Preferences > Cloud points & hover for a point's name (0.25 s), its tags (0.25 s) and a cloud's info menu (2 s).
+- **Points glide** from where they were to where they end up, like clouds do (they used to start at the drop spot).
+- **List view:** right-click a folder > Delete folder… (contents move up into the parent, clashing names are numbered, one Ctrl+Z undoes it). Click, Shift-click (range) and Ctrl-click (add/remove) select files; Ctrl+A selects all, Delete deletes, Esc clears. Hold left + press right moves the whole selection onto a folder. Right-click the selection for batch actions: Category, Add/Remove tag, Color, Move to folder, Copy links, Delete.
+- **Zoom** goes twice as deep (up to 16×).

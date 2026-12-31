@@ -129,8 +129,9 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         (
             files.iter().map(|f| f.key.clone()).collect::<Vec<_>>(),
             d.groups.iter().map(|g| format!("{mode}:{}", g.path)).collect::<Vec<_>>(),
-            std::mem::take(&mut app.key_alias),
-            app.drop_from.take().filter(|h| now - h.2 < 4.0).map(|h| (h.0, h.1)),
+            // keep the old-key hints until a layout that actually uses them arrives
+            if node_keys_hit_alias(&app.key_alias, &files) { std::mem::take(&mut app.key_alias) } else { app.key_alias.clone() },
+            None,
         )
     } else {
         (Vec::new(), Vec::new(), Default::default(), None)
@@ -156,7 +157,7 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         let s = ui.input(|i| i.smooth_scroll_delta.y);
         if s != 0.0 {
             app.cam_anim = None;
-            app.zoom_goal = (app.zoom_goal * (1.0 + s * 0.0015)).clamp(0.2, 8.0);
+            app.zoom_goal = (app.zoom_goal * (1.0 + s * 0.0015)).clamp(0.2, 16.0);
         }
     }
     // zoom glides toward its goal instead of jumping
@@ -175,7 +176,7 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     let gpts: Vec<Projected> = lay.centers.iter().map(|&p| pr.project(p)).collect();
     // point size is fixed on screen: the same at every zoom and angle
     // points grow gently with zoom (square root): zoomed out stays uncrowded, zoomed in is easy to see
-    let point_scale = app.cfg.point_scale.clamp(0.3, 6.0) * app.cam.zoom.clamp(0.2, 8.0).sqrt();
+    let point_scale = app.cfg.point_scale.clamp(0.3, 6.0) * app.cam.zoom.clamp(0.2, 16.0).sqrt();
     let node_r = |i: usize| -> f32 {
         let norm = (files[i].size as f32 + 1.0).ln() / (d.max_size as f32 + 1.0).ln();
         // size follows zoom gently; viewing angle never changes it
@@ -185,41 +186,8 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     let has_link_colors = store_has("link:");
     let has_file_colors = store_has("file:");
 
-    // ---- star dust: tiny specks scattered through the space; they shift against each other as you rotate and zoom
-    if th.dust > 0.01 {
-        let count = (150.0 * th.dust.min(3.0)) as usize;
-        let tt = now as f32;
-        let hash = |k: u32, salt: u32| -> f32 {
-            let mut h = k.wrapping_mul(0x9e37_79b1) ^ salt.wrapping_mul(0x85eb_ca6b);
-            h ^= h >> 15;
-            h = h.wrapping_mul(0x2c1b_3c6d);
-            h ^= h >> 12;
-            h = h.wrapping_mul(0x297a_2d39);
-            h ^= h >> 15;
-            (h & 0xffff) as f32 / 65535.0
-        };
-        let span = ext * 1.7;
-        for k in 0..count as u32 {
-            let ph = hash(k, 7) * 6.283;
-            let p = [
-                (hash(k, 1) * 2.0 - 1.0) * span + (tt * 0.05 + ph).sin() * ext * 0.05,
-                (hash(k, 2) * 2.0 - 1.0) * span + (tt * 0.04 + ph * 1.3).cos() * ext * 0.05,
-                (hash(k, 3) * 2.0 - 1.0) * span + (tt * 0.03 + ph * 0.7).sin() * ext * 0.05,
-            ];
-            let q = pr.project(p);
-            let pos = pos2(q.x, q.y);
-            if !rect.contains(pos) {
-                continue;
-            }
-            // nearer specks are bigger and brighter, so the depth reads
-            let near = (q.s * 0.8).clamp(0.45, 1.6);
-            let size = (0.6 + 1.3 * hash(k, 4)) * near * (0.8 + 0.2 * app.cam.zoom.clamp(0.2, 8.0).sqrt());
-            let a = (0.12 + 0.4 * hash(k, 5)) * near * th.dust.min(1.6);
-            let col = if hash(k, 6) > 0.8 { th.accent } else if th.dark { th.text } else { th.muted };
-            painter.circle_filled(pos, size, alpha(col, a.clamp(0.0, 0.8)));
-        }
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
-    }
+    // ---- skybox: distant stars and faint galaxies behind everything
+    super::orb::skybox(&painter, rect, &pr, th);
 
     // ---- links as screen-space curves
     let mut lines: Vec<LinkLine> = Vec::new();
@@ -357,10 +325,7 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                 let target_path = drop_target.map(|t| d.groups[t].path.clone()).unwrap_or_default();
                 match &drag {
                     DragKind::Node(rel) => {
-                        if let (Some(i), Some(pt)) = (app.index_of(rel), ptr) {
-                            app.drop_from = Some((files[i].key.clone(), pr.unproject_at_target(pt.x, pt.y), now));
-                        }
-                        app.move_file_to_cloud(rel, &target_path)
+                                        app.move_file_to_cloud(rel, &target_path)
                     }
                     DragKind::Group(g) => {
                         let path = d.groups[*g].path.clone();
@@ -463,7 +428,7 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         Hit::Ghost(i, _) => hot_node[i] = true,
         Hit::None => {}
     }
-    let tag_on = app.filters.tag.is_some();
+    let tag_on = !app.filters.tags.is_empty();
     let dragged_rel = match &app.cloud_drag {
         Some(DragKind::Node(r)) => Some(r.clone()),
         _ => None,
@@ -501,15 +466,18 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
             body *= 0.4;
         }
         let body = crate::anim::tween(&ctx, gid.with("body"), body);
-        painter.circle_filled(c, r, alpha(tint, body * fade));
-        painter.circle_filled(c - vec2(r * 0.28, r * 0.3), r * 0.55, alpha(Color32::WHITE, if th.dark { 0.025 } else { 0.18 } * fade));
+        let light = pr.view_dir(super::orb::LIGHT_WORLD);
+        super::orb::soft_sphere(&painter, c, r, tint, (body * fade * 1.5).min(0.5), light, if hov || is_target { 1.4 } else { 0.6 }, th.dark);
+        super::orb::sphere_rings(&painter, &pr, c, r, tint, (th.sphere * if hov { 1.8 } else { 1.0 }).min(2.0));
         if is_target {
             let ok = matches!(drop_state, Some(Ok(())));
             let col = if ok { th.accent } else { th.danger };
             painter.circle_stroke(c, r + 3.0, Stroke::new(4.0, alpha(col, 0.35)));
             painter.circle_stroke(c, r, Stroke::new(2.6, col));
         } else {
-            painter.circle_stroke(c, r, Stroke::new(if moving { 1.0 } else { 1.2 }, alpha(tint, 0.6 * fade * if moving { 0.4 } else { 1.0 })));
+            if hov {
+                painter.circle_stroke(c, r, Stroke::new(1.0, alpha(tint, 0.35)));
+            }
         }
         let count = d.group_of.iter().filter(|&&x| x == g).count();
         // tiny clouds only show their name when pointed at, so labels do not pile up
@@ -671,14 +639,17 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         let (prev, t0): (String, f64) = ui.ctx().data(|d| d.get_temp(hid)).unwrap_or_default();
         let t0 = if prev == key { t0 } else { now };
         ui.ctx().data_mut(|d| d.insert_temp(hid, (key, t0)));
-        let ready = hit != Hit::None && now - t0 >= app.cfg.hover_delay as f64;
-        if hit != Hit::None && !ready {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+        let waited = now - t0;
+        let (name_wait, tag_wait, cloud_wait) = (app.cfg.name_delay as f64, app.cfg.tag_delay as f64, app.cfg.cloud_delay as f64);
+        let longest = if matches!(hit, Hit::Node(_)) { name_wait.max(tag_wait) } else { cloud_wait };
+        if hit != Hit::None && waited < longest {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
-        ready
+        (hit != Hit::None && waited >= cloud_wait, matches!(hit, Hit::Node(_)) && waited >= name_wait, matches!(hit, Hit::Node(_)) && waited >= tag_wait)
     };
+    let (hover_ready, name_ready, tag_ready) = hover_ready;
     // hover: the name above the point, its category above that, its tags in a ring around it; all the same size
-    if let (true, Hit::Node(i)) = (hover_ready, hit) {
+    if let (true, Hit::Node(i)) = (name_ready, hit) {
         let c = pts[i].xy();
         let r0 = node_r(i);
         let bg = if th.dark { rgb(0x1a2023) } else { rgb(0xffffff) };
@@ -697,7 +668,7 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
             let cc = cat_color(th, &d, d.cat_of[i]);
             pill(pos2(c.x, name_r.top() - 4.0), Align2::CENTER_BOTTOM, cat.rsplit('/').next().unwrap_or(&cat), cc, cc);
         }
-        if let Some(m) = meta {
+        if let Some(m) = meta.filter(|_| tag_ready) {
             let tags: Vec<&String> = m.tags.iter().collect();
             let shown = tags.len().min(8);
             let extra = tags.len() - shown;
@@ -1069,4 +1040,8 @@ fn tooltip(ui: &mut Ui, th: &Theme, app: &App, d: &Derived, files: &[Arc<FileRec
         }
         Hit::None => {}
     }
+}
+
+fn node_keys_hit_alias(alias: &std::collections::HashMap<String, String>, files: &[std::sync::Arc<crate::model::FileRec>]) -> bool {
+    !alias.is_empty() && files.iter().any(|f| alias.contains_key(&f.key))
 }

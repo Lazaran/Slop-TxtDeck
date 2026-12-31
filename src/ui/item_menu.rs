@@ -251,3 +251,163 @@ pub fn tag_menu(app: &mut App, ui: &mut Ui, th: &Theme, tag: &str) {
         ui.close();
     }
 }
+
+/// The right-click menu for several selected files at once.
+pub fn batch_menu(app: &mut App, ui: &mut Ui, th: &Theme, rels: &[String]) {
+    let _ = th;
+    let d = app.derived.clone();
+    let keys: Vec<String> = rels.iter().filter_map(|r| app.index_of(r).map(|i| app.files[i].key.clone())).collect();
+    ui.set_min_width(200.0);
+    ui.label(RichText::new(format!("{} files selected", rels.len())).strong());
+    ui.separator();
+    if ui.button("Copy links").on_hover_text("Copies [[name]] for each file").clicked() {
+        let txt: Vec<String> = rels.iter().filter_map(|r| app.index_of(r).map(|i| format!("[[{}]]", app.files[i].stem))).collect();
+        ui.ctx().copy_text(txt.join(" "));
+        ui.close();
+    }
+    ui.separator();
+
+    ui.menu_button("Category for all", |ui| {
+        ui.set_min_width(260.0);
+        ui.set_max_width(260.0);
+        let mut pick: Option<Option<String>> = None;
+        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+            if ui.button("None").clicked() {
+                pick = Some(None);
+            }
+            for c in &d.cats {
+                let depth = c.matches('/').count();
+                let name = c.rsplit('/').next().unwrap_or(c);
+                if ui.button(format!("{}{}", "      ".repeat(depth), name)).clicked() {
+                    pick = Some(Some(c.clone()));
+                }
+            }
+        });
+        ui.separator();
+        let (txt, enter) = menu_text(ui, "bnewcat", "New category… (use / for a sub-category)");
+        if enter && !txt.trim().is_empty() {
+            pick = Some(Some(txt.split('/').map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")));
+        }
+        if let Some(c) = pick {
+            app.checkpoint(&format!("set category on {} files", keys.len()), &[]);
+            for k in &keys {
+                app.store.set_category(k, c.clone());
+            }
+            app.mark_store_changed();
+            ui.close();
+        }
+    });
+
+    ui.menu_button("Add tag to all", |ui| {
+        ui.set_min_width(260.0);
+        ui.set_max_width(260.0);
+        let mut add: Option<String> = None;
+        egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+            for (t, _) in d.tags.iter() {
+                if ui.button(format!("#{t}")).clicked() {
+                    add = Some(t.clone());
+                }
+            }
+        });
+        ui.separator();
+        let (txt, enter) = menu_text(ui, "bnewtag", "New tag… (Enter)");
+        if enter && !txt.trim().is_empty() {
+            add = Some(txt.trim().to_string());
+        }
+        if let Some(t) = add {
+            app.checkpoint(&format!("tag {} files", keys.len()), &[]);
+            for k in &keys {
+                app.store.add_tag(k, &t);
+            }
+            app.mark_store_changed();
+            ui.close();
+        }
+    });
+
+    ui.menu_button("Remove tag from all", |ui| {
+        ui.set_min_width(220.0);
+        let mut present: Vec<String> = Vec::new();
+        for k in &keys {
+            if let Some(m) = app.store.meta(k) {
+                for t in &m.tags {
+                    if !present.contains(t) {
+                        present.push(t.clone());
+                    }
+                }
+            }
+        }
+        present.sort();
+        if present.is_empty() {
+            ui.label(RichText::new("None of them have tags").weak());
+        }
+        let mut rm: Option<String> = None;
+        for t in &present {
+            if ui.button(format!("#{t}")).clicked() {
+                rm = Some(t.clone());
+            }
+        }
+        if let Some(t) = rm {
+            app.checkpoint(&format!("untag {} files", keys.len()), &[]);
+            for k in &keys {
+                app.store.remove_tag(k, &t);
+            }
+            app.mark_store_changed();
+            ui.close();
+        }
+    });
+
+    ui.menu_button("Color for all", |ui| {
+        let mut pick: Option<Option<u32>> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.set_max_width(190.0);
+            for c in model::CAT_PALETTE {
+                let (r, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+                ui.painter().circle_filled(r.center(), 9.0, super::rgb(c));
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    pick = Some(Some(c));
+                }
+            }
+        });
+        if ui.button("Clear color").clicked() {
+            pick = Some(None);
+        }
+        if let Some(c) = pick {
+            app.checkpoint(&format!("color {} files", keys.len()), &[]);
+            for k in &keys {
+                app.store.set_color(&format!("file:{k}"), c);
+            }
+            app.mark_store_changed();
+            ui.close();
+        }
+    });
+
+    ui.menu_button("Move all to folder", |ui| {
+        ui.set_min_width(260.0);
+        ui.set_max_width(260.0);
+        let mut to: Option<String> = None;
+        egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+            if ui.button("(top folder)").clicked() {
+                to = Some(String::new());
+            }
+            let mut dirs = app.dirs.clone();
+            dirs.sort();
+            for dir in &dirs {
+                let depth = dir.matches('/').count();
+                let name = dir.rsplit('/').next().unwrap_or(dir);
+                if ui.button(format!("{}{}", "      ".repeat(depth), name)).clicked() {
+                    to = Some(dir.clone());
+                }
+            }
+        });
+        if let Some(t) = to {
+            app.move_files_as(rels, &t, crate::GroupBy::Folder);
+            ui.close();
+        }
+    });
+
+    ui.separator();
+    if ui.button(RichText::new("Delete selected…").color(super::rgb(0xff8a7a))).clicked() {
+        app.dialog = Some(Dialog::ConfirmDeleteMany { rels: rels.to_vec() });
+        ui.close();
+    }
+}

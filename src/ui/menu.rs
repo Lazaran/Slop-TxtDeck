@@ -191,11 +191,18 @@ fn prefs_menu(app: &mut App, ui: &mut Ui) {
         ui.label("Point size");
         changed |= ui.add(egui::Slider::new(&mut app.cfg.point_scale, 0.5..=5.0).step_by(0.1).suffix("×")).changed();
         ui.add_space(4.0);
-        ui.label("Wait before hover info appears");
-        changed |= ui.add(egui::Slider::new(&mut app.cfg.hover_delay, 0.0..=8.0).step_by(0.1).suffix(" s")).changed();
-        if ui.button("Reset both").clicked() {
+        ui.add_space(4.0);
+        ui.label("Wait before a point's name shows");
+        changed |= ui.add(egui::Slider::new(&mut app.cfg.name_delay, 0.0..=4.0).step_by(0.05).suffix(" s")).changed();
+        ui.label("Wait before a point's tags show");
+        changed |= ui.add(egui::Slider::new(&mut app.cfg.tag_delay, 0.0..=4.0).step_by(0.05).suffix(" s")).changed();
+        ui.label("Wait before a cloud's info menu shows");
+        changed |= ui.add(egui::Slider::new(&mut app.cfg.cloud_delay, 0.0..=8.0).step_by(0.1).suffix(" s")).changed();
+        if ui.button("Reset all").clicked() {
             app.cfg.point_scale = 2.0;
-            app.cfg.hover_delay = 2.0;
+            app.cfg.name_delay = 0.25;
+            app.cfg.tag_delay = 0.25;
+            app.cfg.cloud_delay = 2.0;
             changed = true;
         }
     });
