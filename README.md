@@ -97,3 +97,13 @@ beside the .exe when that folder is writable). Send that file along with a descr
 - **Points glide** from where they were to where they end up, like clouds do (they used to start at the drop spot).
 - **List view:** right-click a folder > Delete folder… (contents move up into the parent, clashing names are numbered, one Ctrl+Z undoes it). Click, Shift-click (range) and Ctrl-click (add/remove) select files; Ctrl+A selects all, Delete deletes, Esc clears. Hold left + press right moves the whole selection onto a folder. Right-click the selection for batch actions: Category, Add/Remove tag, Color, Move to folder, Copy links, Delete.
 - **Zoom** goes twice as deep (up to 16×).
+
+## Round 9
+
+- **Name clashes when moving:** moving files or folders (Cloud, List, or the batch "Move all to folder") into a folder that already has the same name keeps both and numbers the newcomer: `Notes (2).txt`, `Projects (2)`. A popup lists every rename first ("Move and rename" / "Cancel"). A batch shows one popup; items that clash with each other are numbered too. One Ctrl+Z undoes the whole move. Without a clash it just moves.
+- **Details > Tags** is a dropdown like Category: tick any tag, or type a new one at the top. Under it, only this file's tags show as chips (click lights them up, right-click for the tag menu).
+- **Tag shimmer:** one band per point, sweeping at the old speed. Its color slides through all of the point's tag colors, so it is easy to tell from the base color. Then the point rests for a random 0.5-1 s before its next sweep. Every point has its own clock.
+- **Skybox** is now the cube map `assets/sky/*.png` (neon flames nebula), drawn far away: the sky turns at about a third of the camera's turn. Black is transparent, so it works on light themes too. Slider: "Sky: stars & galaxies" is its strength.
+- **Clouds glide** when moved into or out of other clouds (Folders and Categories). Points keep their glide.
+- **List view:** only the little arrow opens or closes a folder. Clicking the row just selects it.
+- **Context menus:** egui closed a menu on any click, which is why clicking a text box or anything in a submenu shut everything. Menus now close only on a click outside them (or after an action). Tag ticks stay open so you can apply several.

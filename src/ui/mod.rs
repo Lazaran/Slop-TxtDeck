@@ -254,6 +254,25 @@ fn segmented<T: PartialEq + Copy>(ui: &mut Ui, th: &Theme, cur: &mut T, items: &
     changed
 }
 
+/// Right-click menus that stay open while you use them. egui's default closes a menu on ANY click, which is what shut
+/// the whole menu when you clicked a text box or something inside a submenu. Here only a click outside the menu (and its
+/// submenus) closes it; items that act call `ui.close()` themselves.
+pub trait CtxMenu {
+    fn ctx_menu(&self, add_contents: impl FnOnce(&mut Ui));
+}
+
+impl CtxMenu for egui::Response {
+    fn ctx_menu(&self, add_contents: impl FnOnce(&mut Ui)) {
+        use egui::containers::menu::MenuConfig;
+        use egui::{Popup, PopupCloseBehavior, UiKind, UiStackInfo};
+        let cfg = MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+        Popup::context_menu(self)
+            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+            .info(UiStackInfo::new(UiKind::Menu).with_tag_value(MenuConfig::MENU_CONFIG_TAG, cfg))
+            .show(add_contents);
+    }
+}
+
 fn chip(ui: &mut Ui, th: &Theme, text: &str, active: bool, dot: Option<Color32>) -> egui::Response {
     let mut job = egui::text::LayoutJob::default();
     let fg = if active { th.on_accent } else { th.text };
@@ -575,7 +594,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, th: &Theme) {
                 app.sel_folder = Some(path.clone());
                 app.dirty = true;
             }
-            resp.context_menu(|ui| folder_menu(app, ui, path));
+            resp.ctx_menu(|ui| folder_menu(app, ui, path));
         }
     });
 }
@@ -697,7 +716,7 @@ fn filter_chips(app: &mut App, ui: &mut Ui, th: &Theme) {
                 app.filters.toggle_tag(t);
                 app.dirty = true;
             }
-            resp.context_menu(|ui| tag_menu(app, ui, th, t));
+            resp.ctx_menu(|ui| tag_menu(app, ui, th, t));
         }
         if d.tags.len() > 16 && ui.add(Button::new(if app.show_all_tags { "fewer" } else { "more…" }).frame(false)).clicked() {
             app.show_all_tags = !app.show_all_tags;
@@ -779,14 +798,14 @@ fn cards_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                         opened = true;
                     }
                     let rel = files[i].rel.clone();
-                    resp.context_menu(|ui| item_menu(app, ui, th, &rel));
+                    resp.ctx_menu(|ui| item_menu(app, ui, th, &rel));
                     for (tr, t) in tag_rects {
                         let tr_resp = ui.interact(tr, egui::Id::new(("card-tag", files[i].key.as_str(), t.as_str())), Sense::click());
                         if tr_resp.clicked() {
                             app.filters.toggle_tag(&t);
                             app.dirty = true;
                         }
-                        tr_resp.context_menu(|ui| tag_menu(app, ui, th, &t));
+                        tr_resp.ctx_menu(|ui| tag_menu(app, ui, th, &t));
                     }
                 }
             });
@@ -968,46 +987,54 @@ fn detail(app: &mut App, ui: &mut Ui, th: &Theme) {
             app.mark_store_changed();
         }
 
-        // tags
+        // tags: a dropdown of every tag (checkboxes) with a new-tag box, then only this file's own tags as chips
         caption(ui, th, "TAGS");
         let mine: Vec<String> = app.store.meta(&key).map(|m| m.tags.iter().cloned().collect()).unwrap_or_default();
         let mut remove: Option<String> = None;
         let mut light: Option<String> = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
-            for t in &mine {
-                let active = app.filters.has_tag(t);
-                let cr = chip(ui, th, &format!("#{t}"), active, Some(tag_color(&app.store, t)));
-                if cr.clicked() {
-                    light = Some(t.clone());
-                }
-                cr.context_menu(|ui| tag_menu(app, ui, th, t));
-                if ui.add(Button::new(RichText::new("×").color(th.muted)).frame(false).min_size(vec2(18.0, 32.0))).on_hover_text("Remove tag").clicked() {
-                    remove = Some(t.clone());
-                }
-                ui.add_space(6.0);
-            }
-        });
-        if mine.is_empty() {
-            ui.label(RichText::new("No tags yet.").size(12.5).color(th.muted));
-        } else {
-        }
-        let r = ui.add(egui::TextEdit::singleline(&mut app.new_tag).desired_width(f32::INFINITY).hint_text("Add tag… (Enter)"));
         let mut add: Option<String> = None;
-        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !app.new_tag.trim().is_empty() {
-            add = Some(app.new_tag.clone());
-            app.new_tag.clear();
-            r.request_focus();
-        }
-        let suggestions: Vec<&String> = d.tags.iter().map(|(t, _)| t).filter(|t| !mine.contains(t)).take(8).collect();
-        if !suggestions.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-                ui.label(RichText::new("Add:").size(12.0).color(th.muted));
-                for t in suggestions {
-                    if ui.add(Button::new(RichText::new(format!("+ #{t}")).size(12.0)).corner_radius(14).min_size(vec2(0.0, 26.0))).clicked() {
-                        add = Some(t.clone());
+        egui::ComboBox::from_id_salt("tags_dd")
+            .width(ui.available_width())
+            .selected_text(if mine.is_empty() { "None".to_string() } else { format!("{} selected", mine.len()) })
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                ui.set_min_width(220.0);
+                let r = ui.add(egui::TextEdit::singleline(&mut app.new_tag).desired_width(f32::INFINITY).hint_text("New tag… (Enter)"));
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !app.new_tag.trim().is_empty() {
+                    add = Some(app.new_tag.clone());
+                    app.new_tag.clear();
+                    r.request_focus();
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for (t, n) in d.tags.iter() {
+                        let mut on = mine.contains(t);
+                        let was = on;
+                        ui.horizontal(|ui| {
+                            let (rc, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+                            ui.painter().circle_filled(rc.center(), 4.0, tag_color(&app.store, t));
+                            ui.checkbox(&mut on, format!("#{t}  ({n})"));
+                        });
+                        if on && !was {
+                            add = Some(t.clone());
+                        } else if !on && was {
+                            remove = Some(t.clone());
+                        }
                     }
+                });
+            });
+        if mine.is_empty() {
+            ui.label(RichText::new("No tags on this file.").size(12.5).color(th.muted));
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+                for t in &mine {
+                    let active = app.filters.has_tag(t);
+                    let cr = chip(ui, th, &format!("#{t}"), active, Some(tag_color(&app.store, t)));
+                    if cr.clicked() {
+                        light = Some(t.clone());
+                    }
+                    cr.ctx_menu(|ui| tag_menu(app, ui, th, t));
                 }
             });
         }

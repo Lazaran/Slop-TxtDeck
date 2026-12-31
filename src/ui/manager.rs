@@ -1,5 +1,6 @@
 //! The tags & categories manager: every tag and category in one place, to rename, recolor, merge and delete.
 
+use super::CtxMenu;
 use super::{caption, open_color, tag_color, Theme};
 use crate::{App, ColorTarget, Dialog, RenameKind};
 use eframe::egui::{self, vec2, Align, Button, Layout, RichText, Sense, Ui};
@@ -29,7 +30,7 @@ pub fn manager(app: &mut App, ui: &mut Ui, th: &Theme) {
                             open_color(app, th, ColorTarget::Tag(t.clone()));
                         }
                         let name = ui.add(egui::Label::new(RichText::new(format!("#{t}")).strong().color(col)).truncate().sense(Sense::click()));
-                        name.context_menu(|ui| super::item_menu::tag_menu(app, ui, th, t));
+                        name.ctx_menu(|ui| super::item_menu::tag_menu(app, ui, th, t));
                         ui.label(RichText::new(n.to_string()).size(12.0).color(th.muted)).on_hover_text("files");
                     });
                 });

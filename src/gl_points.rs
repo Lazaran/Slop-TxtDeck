@@ -128,18 +128,42 @@ vec3 hsv(float h, float s, float v) {
     return v * mix(vec3(1.0), k, s);
 }
 
-// one tag: a soft band in the tag's color across the ball at the tag's own angle, drifting back and forth
-vec3 shimmer(vec3 col, vec3 tag, float t, float n, vec2 uv, float z) {
+float h11(float x) { return fract(sin(x * 12.9898) * 43758.5453); }
+vec3 tagc(float i) {
+    if (i < 0.5) return v_t0;
+    if (i < 1.5) return v_t1;
+    if (i < 2.5) return v_t2;
+    if (i < 3.5) return v_t3;
+    return v_t4;
+}
+// a gradient through all of the point's tag colors, f in 0..1
+vec3 grad(float f, float n) {
+    if (n < 1.5) return v_t0;
+    float x = clamp(f, 0.0, 1.0) * (n - 1.0);
+    float i = floor(x);
+    return mix(tagc(i), tagc(min(i + 1.0, n - 1.0)), x - i);
+}
+
+// ONE band sweeps across the ball, its color shifting through every tag color; then the point rests 0.5-1 s.
+// Each point runs its own clock, so they never pulse together.
+vec3 shimmer(vec3 col, float n, vec2 uv, float z) {
     float phase = v_misc.y;
-    float ang = u_time * u_look.z * 0.55 + phase + t * 6.2831853 / max(n, 1.0) + t * 0.9;
+    float sp = max(u_look.z, 0.05);
+    float dur = 2.7 / sp;
+    float slot = dur + 0.75;
+    float tt = u_time + fract(phase * 7.31) * 40.0;
+    float k = floor(tt / slot);
+    float local = tt - k * slot;
+    float off = 0.25 * h11(k * 1.7 + phase * 3.1);
+    float x = (local - off) / dur;
+    if (x < 0.0 || x > 1.0) return col;
+    float ang = 6.2831853 * h11(k * 2.3 + phase * 5.7);
     vec2 dir = vec2(cos(ang), sin(ang));
-    float s = dot(uv, dir);
-    float c = 0.8 * sin(u_time * u_look.z * 0.9 + phase * 1.3 + t * 2.1);
-    float d = (s - c) / 0.46;
+    float sc = mix(-1.55, 1.55, x);
+    float d = (dot(uv, dir) - sc) / 0.42;
     float band = exp(-d * d);
-    // only the tag's own color, a touch lighter at the heart of the band
-    vec3 bandcol = mix(tag, vec3(1.0), 0.16 * band);
-    return mix(col, bandcol, clamp(band * 0.85 * u_look.y, 0.0, 1.0) * (0.5 + 0.5 * z));
+    vec3 bandcol = mix(grad(d * 0.5 + 0.5, n), vec3(1.0), 0.12 * band);
+    return mix(col, bandcol, clamp(band * 0.9 * u_look.y, 0.0, 1.0) * (0.5 + 0.5 * z));
 }
 
 void main() {
@@ -153,11 +177,7 @@ void main() {
     float diff = max(dot(n, L), 0.0);
     vec3 col = v_base.rgb * (0.74 + 0.36 * diff);
     float n_tags = v_misc.z;
-    if (n_tags > 0.5) col = shimmer(col, v_t0, 0.0, n_tags, v_uv, z);
-    if (n_tags > 1.5) col = shimmer(col, v_t1, 1.0, n_tags, v_uv, z);
-    if (n_tags > 2.5) col = shimmer(col, v_t2, 2.0, n_tags, v_uv, z);
-    if (n_tags > 3.5) col = shimmer(col, v_t3, 3.0, n_tags, v_uv, z);
-    if (n_tags > 4.5) col = shimmer(col, v_t4, 4.0, n_tags, v_uv, z);
+    if (n_tags > 0.5) col = shimmer(col, n_tags, v_uv, z);
     float spec = pow(max(dot(n, normalize(L + vec3(0.0, 0.0, 1.0))), 0.0), 28.0) * 0.3;
     col += vec3(spec);
     // neon rim light: the edge of the ball lights up in its own color

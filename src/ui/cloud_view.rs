@@ -1,5 +1,6 @@
 //! The 3D cloud view: drawing, hover details, right-click menus, picking things up and moving them.
 
+use super::CtxMenu;
 use super::{alpha, cat_color, human_ago, human_size, open_color, open_new_file, point_color, tag_color, Theme};
 use crate::cloud::{self, Projected, Projector};
 use crate::model::{self, FileRec, Graph};
@@ -124,19 +125,22 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     }
     let now = ui.input(|i| i.time);
     let fresh = !app.anim.is_target(&d.layout);
-    let (node_ids, group_ids, aliases, hint) = if fresh {
+    let (node_ids, group_ids, aliases, galiases, hint) = if fresh {
         let mode = if app.cfg.group_by == GroupBy::Folder { 'f' } else { 'c' };
+        let gids = d.groups.iter().map(|g| format!("{mode}:{}", g.path)).collect::<Vec<_>>();
+        // keep the old-name hints until a layout that actually uses them arrives
+        let galias = if gids.iter().any(|g| app.group_alias.contains_key(g)) { std::mem::take(&mut app.group_alias) } else { app.group_alias.clone() };
         (
             files.iter().map(|f| f.key.clone()).collect::<Vec<_>>(),
-            d.groups.iter().map(|g| format!("{mode}:{}", g.path)).collect::<Vec<_>>(),
-            // keep the old-key hints until a layout that actually uses them arrives
+            gids,
             if node_keys_hit_alias(&app.key_alias, &files) { std::mem::take(&mut app.key_alias) } else { app.key_alias.clone() },
+            galias,
             None,
         )
     } else {
-        (Vec::new(), Vec::new(), Default::default(), None)
+        (Vec::new(), Vec::new(), Default::default(), Default::default(), None)
     };
-    let lay = app.anim.frame(now, &d.layout, &node_ids, &group_ids, &d.group_of, &app.cfg.interp, &aliases, hint);
+    let lay = app.anim.frame(now, &d.layout, &node_ids, &group_ids, &d.group_of, &app.cfg.interp, &aliases, &galiases, hint);
     if app.anim.running {
         ui.ctx().request_repaint();
     }
@@ -570,7 +574,7 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                 radius: r,
                 rgb: f(base),
                 alpha: a,
-                phase: spin + i as f32 * 0.37,
+                phase: { let mut h: u32 = 2166136261; for b in files[i].key.bytes() { h = (h ^ b as u32).wrapping_mul(16777619); } (h % 10000) as f32 / 100.0 },
                 tags: tags.iter().map(|&t| f(t)).collect(),
             });
         } else {
@@ -775,7 +779,7 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
 
     // right-click menu (not on the frame a drag was dropped)
     if !app.drag_ended && !dragging {
-        resp.context_menu(|ui| cloud_menu(app, ui, th));
+        resp.ctx_menu(|ui| cloud_menu(app, ui, th));
     }
 }
 

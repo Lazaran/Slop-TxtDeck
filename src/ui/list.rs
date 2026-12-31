@@ -1,5 +1,6 @@
 //! List view: connected folders as a collapsible tree, every file one line.
 
+use super::CtxMenu;
 use super::{cat_color, chip_text_color, human_size, Theme};
 use crate::anim::{ease, tween};
 use crate::App;
@@ -277,11 +278,15 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                     let open_k = tween(&ctx, id.with("arrow"), *open as i32 as f32);
                     paint_folder(&p, rect, th, name, *depth, *count, open_k);
                     if resp.clicked() {
-                        toggle = Some(path.clone());
+                        if on_arrow(rect, *depth, resp.interact_pointer_pos()) {
+                            toggle = Some(path.clone());
+                        } else {
+                            app.sel_folder = Some(path.clone());
+                        }
                     }
                     let path = path.clone();
                     if !carrying {
-                        resp.context_menu(|ui| super::folder_menu(app, ui, &path));
+                        resp.ctx_menu(|ui| super::folder_menu(app, ui, &path));
                     }
                 }
                 Row::File { idx, depth } => {
@@ -360,7 +365,7 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                         app.list_anchor = Some(rel.clone());
                     }
                     if !carrying {
-                        resp.clone().context_menu(|ui| {
+                        resp.clone().ctx_menu(|ui| {
                             if app.list_sel.len() > 1 && app.list_sel.contains(&rel) {
                                 let mut rels: Vec<String> = visible.iter().filter(|v| app.list_sel.contains(*v)).cloned().collect();
                                 rels.dedup();
@@ -383,7 +388,7 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                 app.filters.toggle_tag(&t);
                 app.dirty = true;
             }
-            tr.on_hover_cursor(egui::CursorIcon::PointingHand).context_menu(|ui| super::tag_menu(app, ui, th, &t));
+            tr.on_hover_cursor(egui::CursorIcon::PointingHand).ctx_menu(|ui| super::tag_menu(app, ui, th, &t));
         }
 
         // hold the left button on a file or folder, then press the right one too: carry it onto a folder row
@@ -467,10 +472,14 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                 paint_folder(&p, rect, th, name, *depth, *count, *open as i32 as f32);
                 p.line_segment([pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())], Stroke::new(1.0, th.line));
                 if resp.clicked() {
-                    toggle = Some(path.clone());
+                    if on_arrow(rect, *depth, resp.interact_pointer_pos()) {
+                        toggle = Some(path.clone());
+                    } else {
+                        app.sel_folder = Some(path.clone());
+                    }
                 }
                 let path = path.clone();
-                resp.context_menu(|ui| super::folder_menu(app, ui, &path));
+                resp.ctx_menu(|ui| super::folder_menu(app, ui, &path));
             }
         }
     });
@@ -548,6 +557,13 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         let ctx = ui.ctx().clone();
         app.open_selected(&ctx);
     }
+}
+
+/// Only the little triangle opens or closes a folder; the rest of the row just selects it.
+fn on_arrow(rect: Rect, depth: usize, pos: Option<egui::Pos2>) -> bool {
+    let Some(pos) = pos else { return false };
+    let cx = rect.left() + 12.0 + depth as f32 * 20.0 + 6.0;
+    (pos.x - cx).abs() <= 13.0
 }
 
 fn paint_folder(p: &egui::Painter, rect: Rect, th: &Theme, name: &str, depth: usize, count: usize, open_k: f32) {

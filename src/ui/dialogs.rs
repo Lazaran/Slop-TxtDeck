@@ -404,6 +404,36 @@ pub fn draw(app: &mut App, ctx: &egui::Context, th: &Theme) {
                 keep = Some(Dialog::ConfirmDeleteMany { rels });
             }
         }
+        Dialog::ConfirmMove { plans } => {
+            let mut done = false;
+            let mut open = true;
+            let clashes: Vec<&crate::MovePlan> = plans.iter().filter(|p| p.old_name != p.new_name).collect();
+            let target = plans.first().map(|p| p.target.clone()).unwrap_or_default();
+            egui::Window::new("Name already in use").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).open(&mut open).show(ctx, |ui| {
+                ui.set_width(420.0);
+                ui.label(format!("{} of {} item(s) share a name with something already in {}. They keep both, with the next free number:", clashes.len(), plans.len(), if target.is_empty() { "the top folder" } else { &target }));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    for p in &clashes {
+                        ui.label(RichText::new(format!("{}  →  {}", p.old_name, p.new_name)).monospace().size(12.5));
+                    }
+                });
+                ui.label(RichText::new("Nothing is overwritten. Ctrl+Z undoes the whole move.").size(12.0).color(th.muted));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Move and rename").color(th.on_accent)).fill(th.accent)).clicked() {
+                        app.execute_plans(&plans);
+                        done = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = true;
+                    }
+                });
+            });
+            if open && !done {
+                keep = Some(Dialog::ConfirmMove { plans });
+            }
+        }
         Dialog::DeleteFolder { path } => {
             let name = path.rsplit('/').next().unwrap_or(&path).to_string();
             let files = app.files.iter().filter(|f| f.rel.starts_with(&format!("{path}/"))).count();

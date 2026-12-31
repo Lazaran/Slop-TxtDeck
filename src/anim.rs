@@ -198,6 +198,7 @@ impl Anim {
         group_of: &[usize],
         cfg: &InterpCfg,
         aliases: &HashMap<String, String>,
+        group_aliases: &HashMap<String, String>,
         hint: Option<(String, V3)>,
     ) -> Arc<Layout> {
         let changed = !self.is_target(target);
@@ -271,7 +272,7 @@ impl Anim {
         let mut own = Vec::with_capacity(gcount);
         for g in 0..gcount {
             let (tc, tr, toc, tor) = (target.centers[g], target.radii[g], target.own[g].0, target.own[g].1);
-            let from = self.from_groups.get(&self.group_ids[g]).copied().or_else(|| {
+            let from = self.from_groups.get(&self.group_ids[g]).copied().or_else(|| group_aliases.get(&self.group_ids[g]).and_then(|o| self.from_groups.get(o)).copied()).or_else(|| {
                 // a cloud that did not exist: it grows out of the middle of the files it now holds
                 let pts: Vec<V3> = members.get(g).map(|m| m.iter().filter_map(|&i| node_from[i]).collect()).unwrap_or_default();
                 if pts.is_empty() {
@@ -338,15 +339,15 @@ mod tests {
         let mem = vec![0usize];
         let al = HashMap::new();
         let l1 = lay(0.0);
-        let r = a.frame(0.0, &l1, &ids, &gids, &mem, &cfg, &al, None);
+        let r = a.frame(0.0, &l1, &ids, &gids, &mem, &cfg, &al, &HashMap::new(), None);
         assert!(Arc::ptr_eq(&r, &l1));
         let l2 = lay(100.0);
-        let r = a.frame(1.0, &l2, &ids, &gids, &mem, &cfg, &al, None);
+        let r = a.frame(1.0, &l2, &ids, &gids, &mem, &cfg, &al, &HashMap::new(), None);
         assert!(r.node_pos[0][0].abs() < 1e-3, "starts where it was");
-        let r = a.frame(1.5, &l2, &ids, &gids, &mem, &cfg, &al, None);
+        let r = a.frame(1.5, &l2, &ids, &gids, &mem, &cfg, &al, &HashMap::new(), None);
         assert!((r.node_pos[0][0] - 50.0).abs() < 1.0 && a.running);
         assert!((r.centers[0][0] - 50.0).abs() < 1.0);
-        let r = a.frame(2.5, &l2, &ids, &gids, &mem, &cfg, &al, None);
+        let r = a.frame(2.5, &l2, &ids, &gids, &mem, &cfg, &al, &HashMap::new(), None);
         assert!(Arc::ptr_eq(&r, &l2) && !a.running);
     }
 
@@ -356,12 +357,12 @@ mod tests {
         let mut a = Anim::default();
         let gids = vec!["g".to_string()];
         let mem = vec![0usize];
-        a.frame(0.0, &lay(0.0), &["old".to_string()], &gids, &mem, &cfg, &HashMap::new(), None);
+        a.frame(0.0, &lay(0.0), &["old".to_string()], &gids, &mem, &cfg, &HashMap::new(), &HashMap::new(), None);
         let mut al = HashMap::new();
         al.insert("new".to_string(), "old".to_string());
-        let r = a.frame(1.0, &lay(100.0), &["new".to_string()], &gids, &mem, &cfg, &al, None);
+        let r = a.frame(1.0, &lay(100.0), &["new".to_string()], &gids, &mem, &cfg, &al, &HashMap::new(), None);
         assert!(r.node_pos[0][0].abs() < 1e-3);
-        let r = a.frame(1.0, &lay(40.0), &["x".to_string()], &gids, &mem, &cfg, &HashMap::new(), Some(("x".into(), [-30.0, 0.0, 0.0])));
+        let r = a.frame(1.0, &lay(40.0), &["x".to_string()], &gids, &mem, &cfg, &HashMap::new(), &HashMap::new(), Some(("x".into(), [-30.0, 0.0, 0.0])));
         assert!((r.node_pos[0][0] + 30.0).abs() < 1e-3);
     }
 }

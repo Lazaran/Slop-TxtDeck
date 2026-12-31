@@ -150,82 +150,120 @@ fn blob(painter: &Painter, c: Pos2, rx: f32, ry: f32, rot: f32, col: [f32; 3], a
     painter.add(Shape::mesh(mesh));
 }
 
-/// Far-away stars, a faint band of galaxy light and a few galaxy clusters. Only the camera's rotation
-/// moves them, so you can turn through the scene and feel its depth, and nothing here can hide a point or a cloud.
+const SKY_N: usize = 332;
+static SKY_FACES: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
+
+fn sky_faces() -> &'static Vec<Vec<u8>> {
+    SKY_FACES.get_or_init(|| {
+        let srcs: [&[u8]; 6] = [
+            include_bytes!("../../assets/sky/posx.png"),
+            include_bytes!("../../assets/sky/negx.png"),
+            include_bytes!("../../assets/sky/posy.png"),
+            include_bytes!("../../assets/sky/negy.png"),
+            include_bytes!("../../assets/sky/posz.png"),
+            include_bytes!("../../assets/sky/negz.png"),
+        ];
+        srcs.iter()
+            .map(|b| {
+                let blank = vec![0u8; SKY_N * SKY_N * 3];
+                let mut dec = png::Decoder::new(std::io::Cursor::new(*b));
+                dec.set_transformations(png::Transformations::EXPAND);
+                let Ok(mut rd) = dec.read_info() else { return blank };
+                let mut buf = vec![0u8; rd.output_buffer_size().unwrap_or(0)];
+                let Ok(info) = rd.next_frame(&mut buf) else { return blank };
+                if info.width as usize != SKY_N || info.height as usize != SKY_N {
+                    return blank;
+                }
+                let ch = info.color_type.samples();
+                let mut out = Vec::with_capacity(SKY_N * SKY_N * 3);
+                for px in buf[..info.buffer_size()].chunks(ch) {
+                    let (r, g, b) = if ch >= 3 { (px[0], px[1], px[2]) } else { (px[0], px[0], px[0]) };
+                    out.extend_from_slice(&[r, g, b]);
+                }
+                out
+            })
+            .collect()
+    })
+}
+
+/// Colour of the cube map in direction `d` (world space), bilinear inside the face. Standard GL face layout.
+pub fn cube_sample(d: [f32; 3]) -> [f32; 3] {
+    let faces = sky_faces();
+    let (x, y, z) = (d[0], d[1], d[2]);
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    let (face, sc, tc, ma) = if ax >= ay && ax >= az {
+        if x > 0.0 { (0, -z, -y, ax) } else { (1, z, -y, ax) }
+    } else if ay >= az {
+        if y > 0.0 { (2, x, z, ay) } else { (3, x, -z, ay) }
+    } else if z > 0.0 {
+        (4, x, -y, az)
+    } else {
+        (5, -x, -y, az)
+    };
+    let n = SKY_N as f32;
+    let fx = ((sc / ma + 1.0) * 0.5 * n - 0.5).clamp(0.0, n - 1.001);
+    let fy = ((tc / ma + 1.0) * 0.5 * n - 0.5).clamp(0.0, n - 1.001);
+    let (x0, y0) = (fx as usize, fy as usize);
+    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+    let f = &faces[face];
+    let at = |xx: usize, yy: usize, c: usize| f[(yy * SKY_N + xx) * 3 + c] as f32 / 255.0;
+    let mut out = [0.0; 3];
+    for (c, o) in out.iter_mut().enumerate() {
+        let top = at(x0, y0, c) * (1.0 - tx) + at(x0 + 1, y0, c) * tx;
+        let bot = at(x0, y0 + 1, c) * (1.0 - tx) + at(x0 + 1, y0 + 1, c) * tx;
+        *o = top * (1.0 - ty) + bot * ty;
+    }
+    out
+}
+
+/// A cube-map sky, very far away: the camera's turning moves it only a little, so it reads as the distant backdrop
+/// and nothing in it can hide a point or a cloud. Black is transparent, so it works on dark and light themes.
 pub fn skybox(painter: &Painter, rect: Rect, pr: &Projector, th: &Theme) {
     let amount = th.dust.clamp(0.0, 3.0);
-    if amount < 0.02 {
+    if amount < 0.02 || rect.width() < 8.0 || rect.height() < 8.0 {
         return;
     }
-    let painter = painter.with_clip_rect(rect.shrink(1.0));
-    let center = rect.center();
-    let k = rect.width().max(rect.height()) * 0.5 / 1.45;
-    // direction (world) -> screen, or None if it is behind us
-    let place = |w: [f32; 3]| -> Option<(Pos2, f32)> {
-        let v = pr.view_dir(w);
-        let theta = v[2].clamp(-1.0, 1.0).acos();
-        if theta > 1.75 {
-            return None;
+    let painter = painter.with_clip_rect(rect);
+    let rs = pr.sky_rot(0.3);
+    let strength = amount.min(1.5) * if th.dark { 0.55 } else { 0.35 };
+    let scale = 3.0f32;
+    let (w, h) = (((rect.width() / scale) as usize).max(16), ((rect.height() / scale) as usize).max(16));
+    let mut key = (w as u64) << 20 ^ (h as u64) ^ ((th.dark as u64) << 60) ^ ((strength * 1000.0) as u64) << 40;
+    for r in rs.iter() {
+        for v in r {
+            key = key.wrapping_mul(0x100000001b3).wrapping_add((v * 4000.0).round() as i32 as u64);
         }
-        let xy = (v[0] * v[0] + v[1] * v[1]).sqrt().max(1e-5);
-        Some((center + vec2(v[0] / xy, v[1] / xy) * theta * k, theta))
+    }
+    let ctx = painter.ctx().clone();
+    let slot = eframe::egui::Id::new("txtdeck_sky_tex");
+    let cached: Option<(u64, eframe::egui::TextureHandle)> = ctx.data(|d| d.get_temp(slot));
+    let tex = match cached {
+        Some((k, t)) if k == key => t,
+        _ => {
+            // pixel -> direction in view space -> world (the transpose of the slowed rotation)
+            let f = (w.max(h) as f32) * 0.42;
+            let (cx, cy) = (w as f32 * 0.5, h as f32 * 0.5);
+            let mut px = Vec::with_capacity(w * h);
+            for y in 0..h {
+                for x in 0..w {
+                    let (vx, vy, vz) = ((x as f32 + 0.5 - cx) / f, (y as f32 + 0.5 - cy) / f, -1.0f32);
+                    let l = (vx * vx + vy * vy + 1.0).sqrt();
+                    let v = [vx / l, vy / l, vz / l];
+                    let d = [0, 1, 2].map(|j| rs[0][j] * v[0] + rs[1][j] * v[1] + rs[2][j] * v[2]);
+                    let c = cube_sample(d);
+                    let lum = c[0].max(c[1]).max(c[2]);
+                    let a = (lum * 1.6).clamp(0.0, 1.0) * strength.min(1.0);
+                    // premultiplied: colour keeps its hue, black fades out
+                    let k = if lum > 1e-4 { a / lum } else { 0.0 };
+                    let q = |v: f32| (v * k * 255.0).clamp(0.0, 255.0) as u8;
+                    px.push(Color32::from_rgba_premultiplied(q(c[0]), q(c[1]), q(c[2]), (a * 255.0) as u8));
+                }
+            }
+            let img = eframe::egui::ColorImage::new([w, h], px);
+            let t = ctx.load_texture("txtdeck_sky", img, eframe::egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(slot, (key, t.clone())));
+            t
+        }
     };
-    let (ink, warm, cool, haze): (Color32, [f32; 3], [f32; 3], [f32; 3]) = if th.dark {
-        (th.text, [1.0, 0.86, 0.7], [0.7, 0.82, 1.0], [0.55, 0.6, 0.95])
-    } else {
-        (th.muted, [0.55, 0.4, 0.25], [0.3, 0.4, 0.6], [0.35, 0.4, 0.6])
-    };
-    let gain = if th.dark { 1.0 } else { 0.55 };
-
-    // the band of galaxy light: soft blobs strung along a great circle
-    let tilt = [0.35f32, 0.8, 0.48];
-    let n = norm(tilt);
-    let u = norm([n[1], -n[0], 0.0]);
-    let w = [n[1] * u[2] - n[2] * u[1], n[2] * u[0] - n[0] * u[2], n[0] * u[1] - n[1] * u[0]];
-    for i in 0..48u32 {
-        let a = i as f32 / 48.0 * std::f32::consts::TAU;
-        let jitter = (hash(i, 90) - 0.5) * 0.22;
-        let d = [
-            u[0] * a.cos() + w[0] * a.sin() + n[0] * jitter,
-            u[1] * a.cos() + w[1] * a.sin() + n[1] * jitter,
-            u[2] * a.cos() + w[2] * a.sin() + n[2] * jitter,
-        ];
-        if let Some((p, _)) = place(norm(d)) {
-            let rr = k * (0.14 + 0.1 * hash(i, 91));
-            blob(&painter, p, rr, rr * 0.7, hash(i, 92) * 3.0, haze, 0.05 * amount.min(2.0) * gain);
-        }
-    }
-    // galaxy clusters: a glow with a handful of specks inside
-    for g in 0..9u32 {
-        let Some((p, _)) = place(dir_of(g, 300)) else { continue };
-        let rx = k * (0.07 + 0.09 * hash(g, 301));
-        let ry = rx * (0.4 + 0.4 * hash(g, 302));
-        let rot = hash(g, 303) * 3.14;
-        let c = if hash(g, 304) > 0.5 { warm } else { cool };
-        blob(&painter, p, rx, ry, rot, c, 0.17 * amount.min(2.0) * gain);
-        blob(&painter, p, rx * 0.35, ry * 0.4, rot, [1.0, 1.0, 1.0], 0.07 * amount.min(2.0) * gain);
-        for s in 0..9u32 {
-            let (a, d) = (hash(g * 31 + s, 310) * std::f32::consts::TAU, hash(g * 31 + s, 311).sqrt());
-            let (x, y) = (d * rx * a.cos(), d * ry * a.sin());
-            let q = p + vec2(x * rot.cos() - y * rot.sin(), x * rot.sin() + y * rot.cos());
-            painter.circle_filled(q, 0.5 + 0.5 * hash(g * 31 + s, 312), mix(Color32::TRANSPARENT, ink, 0.35 * amount.min(1.5) * gain));
-        }
-    }
-    // the stars: tiny, dim and the same size at every zoom, unlike the points
-    let count = (320.0 * amount.min(3.0)) as u32;
-    for i in 0..count {
-        let Some((p, _)) = place(dir_of(i, 1)) else { continue };
-        if !rect.contains(p) {
-            continue;
-        }
-        let bright = hash(i, 5);
-        let size = 0.45 + 0.75 * bright * bright;
-        let a = (0.2 + 0.6 * bright) * gain * amount.min(1.5);
-        let col = match hash(i, 6) {
-            x if x > 0.86 => mix(Color32::TRANSPARENT, Color32::from_rgb((warm[0] * 255.0) as u8, (warm[1] * 255.0) as u8, (warm[2] * 255.0) as u8), a),
-            x if x > 0.72 => mix(Color32::TRANSPARENT, Color32::from_rgb((cool[0] * 255.0) as u8, (cool[1] * 255.0) as u8, (cool[2] * 255.0) as u8), a),
-            _ => mix(Color32::TRANSPARENT, ink, a),
-        };
-        painter.circle_filled(p, size, col);
-    }
+    painter.image(tex.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }

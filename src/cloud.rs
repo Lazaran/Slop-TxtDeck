@@ -336,6 +336,36 @@ fn mv(a: &M3, v: V3) -> V3 {
 fn tr(a: &M3) -> M3 {
     [[a[0][0], a[1][0], a[2][0]], [a[0][1], a[1][1], a[2][1]], [a[0][2], a[1][2], a[2][2]]]
 }
+/// The same axis, `k` times the angle.
+pub fn scaled_rot(r: &M3, k: f32) -> M3 {
+    let cos = ((r[0][0] + r[1][1] + r[2][2] - 1.0) * 0.5).clamp(-1.0, 1.0);
+    let ang = cos.acos();
+    if ang < 1e-5 {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let mut axis = [r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]];
+    let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    if len < 1e-4 {
+        // half a turn: the axis is the column with the biggest diagonal
+        let i = (0..3).max_by(|&a, &b| r[a][a].total_cmp(&r[b][b])).unwrap_or(0);
+        let mut v = [r[0][i], r[1][i], r[2][i]];
+        v[i] += 1.0;
+        let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+        axis = [v[0] / l, v[1] / l, v[2] / l];
+    } else {
+        axis = [axis[0] / len, axis[1] / len, axis[2] / len];
+    }
+    let t = ang * k;
+    let (s, c) = t.sin_cos();
+    let (x, y, z) = (axis[0], axis[1], axis[2]);
+    let u = 1.0 - c;
+    [
+        [c + x * x * u, x * y * u - z * s, x * z * u + y * s],
+        [y * x * u + z * s, c + y * y * u, y * z * u - x * s],
+        [z * x * u - y * s, z * y * u + x * s, c + z * z * u],
+    ]
+}
+
 pub fn rot_x(t: f32) -> M3 {
     let (s, c) = t.sin_cos();
     [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
@@ -460,6 +490,11 @@ impl Projector {
     /// A direction in world space as seen by the camera (view space: +z points at the viewer).
     pub fn view_dir(&self, d: V3) -> V3 {
         mv(&self.rot, d)
+    }
+
+    /// The camera rotation scaled down to `k` of its angle (0..1): a sky that turns slowly feels very far away.
+    pub fn sky_rot(&self, k: f32) -> M3 {
+        scaled_rot(&self.rot, k)
     }
 
     /// Pixels per layout unit at the depth of `p`.

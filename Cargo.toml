@@ -9,6 +9,7 @@ notify = "9.0.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 log = "0.4"
+png = "0.18"
 egui_dock = { path = "vendor/egui_dock", features = ["serde"] }
 
 [target.'cfg(windows)'.build-dependencies]

@@ -641,8 +641,39 @@ pub enum Dialog {
     TypeToDelete { kind: RenameKind, target: String, typed: String },
     ConfirmDelete { rel: String },
     ConfirmDeleteMany { rels: Vec<String> },
+    ConfirmMove { plans: Vec<MovePlan> },
     DeleteFolder { path: String },
     Interp,
+}
+
+/// One item in a move, with the name it will have after the move (numbered when that name is taken).
+#[derive(Clone, Debug)]
+pub struct MovePlan {
+    pub rel: String,
+    pub is_folder: bool,
+    pub target: String,
+    pub old_name: String,
+    pub new_name: String,
+}
+
+/// `name` if it is free, otherwise "stem (2).ext", "stem (3).ext"… (folders: "name (2)"). `taken` holds lowercase names.
+pub fn unique_name(name: &str, is_folder: bool, taken: &std::collections::HashSet<String>) -> String {
+    if !taken.contains(&name.to_lowercase()) {
+        return name.to_string();
+    }
+    let (stem, ext) = if is_folder { (name, String::new()) } else {
+        match name.rfind('.') {
+            Some(i) if i > 0 => (&name[..i], name[i..].to_string()),
+            _ => (name, String::new()),
+        }
+    };
+    for n in 2.. {
+        let c = format!("{stem} ({n}){ext}");
+        if !taken.contains(&c.to_lowercase()) {
+            return c;
+        }
+    }
+    unreachable!()
 }
 
 pub struct App {
@@ -680,6 +711,8 @@ pub struct App {
     pub anim: anim::Anim,
     /// new key -> old key for files that were just moved (so they glide from where they were)
     pub key_alias: HashMap<String, String>,
+    /// new cloud id -> the id it had before a move, so the cloud can glide from where it was
+    pub group_alias: HashMap<String, String>,
     /// where a dragged file was let go: (old key, spot in the scene, time)
     pub drop_from: Option<(String, cloud::V3, f64)>,
     pub zoom_goal: f32,
@@ -767,6 +800,7 @@ impl App {
             focus_win: 0,
             anim: anim::Anim::default(),
             key_alias: HashMap::new(),
+            group_alias: HashMap::new(),
             drop_from: None,
             zoom_goal: 1.25,
             theme_anim: None,
@@ -1002,8 +1036,22 @@ impl App {
     }
 
     /// Tell the cloud which files are about to change place, so that it flies them there like a drag would.
+    /// Clouds under folder `old` become clouds under `new`: remember it so they glide instead of growing from nothing.
+    fn alias_dirs(&mut self, old: &str, new: &str) {
+        for d in self.dirs.clone() {
+            if let Some(tail) = d.strip_prefix(old).filter(|t| t.is_empty() || t.starts_with('/')) {
+                self.group_alias.insert(format!("f:{new}{tail}"), format!("f:{d}"));
+            }
+        }
+    }
+
     fn alias_moves(&mut self, moves: &[(PathBuf, PathBuf)]) {
         for (from, to) in moves {
+            if let (Some(o), Some(n)) = (self.mounts.rel_of(from), self.mounts.rel_of(to)) {
+                if self.dirs.iter().any(|d| *d == o) {
+                    self.alias_dirs(&o, &n);
+                }
+            }
             for f in self.files.iter() {
                 let new_abs = if f.abs == *from {
                     to.clone()
@@ -1414,31 +1462,33 @@ impl App {
                 self.mark_store_changed();
                 self.status = format!("Moved {} to {}", f.name, if target.is_empty() { "Uncategorized" } else { target });
             }
-            GroupBy::Folder => {
-                if f.folder == target {
-                    return;
-                }
-                let to = self.mounts.abs_of(target).join(&f.name);
-                let (Some(new_key), Some(new_rel)) = (self.mounts.key_of(&to), self.mounts.rel_of(&to)) else {
-                    self.status = "That folder is not connected.".into();
-                    return;
-                };
-                self.checkpoint(&format!("move {}", f.name), &[]);
-                match model::move_path(&f.abs, &to) {
-                    Ok(()) => {
-                        self.store.rekey(&f.key, &new_key);
-                        self.key_alias.insert(new_key.clone(), f.key.clone());
-                        self.note_move(f.abs.clone(), to);
-                        self.mark_store_changed();
-                        self.selected = Some(new_rel);
-                        self.rescan();
-                        self.status = format!("Moved {} to {}", f.name, if target.is_empty() { "(root)" } else { target });
-                    }
-                    Err(e) => {
-                        self.undo.pop();
-                        self.status = format!("Could not move {}: {e}", f.name);
-                    }
-                }
+            GroupBy::Folder => self.request_move(&[(rel.to_string(), false)], target),
+        }
+    }
+
+    /// Does the actual disk move of one file, under `new_name` in the target folder.
+    fn move_file_exec(&mut self, rel: &str, target: &str, new_name: &str) {
+        let Some(i) = self.index_of(rel) else { return };
+        let f = self.files[i].clone();
+        let to = self.mounts.abs_of(target).join(new_name);
+        let (Some(new_key), Some(new_rel)) = (self.mounts.key_of(&to), self.mounts.rel_of(&to)) else {
+            self.status = "That folder is not connected.".into();
+            return;
+        };
+        self.checkpoint(&format!("move {}", f.name), &[]);
+        match model::move_path(&f.abs, &to) {
+            Ok(()) => {
+                self.store.rekey(&f.key, &new_key);
+                self.key_alias.insert(new_key.clone(), f.key.clone());
+                self.note_move(f.abs.clone(), to);
+                self.mark_store_changed();
+                self.selected = Some(new_rel);
+                self.rescan();
+                self.status = format!("Moved {} to {}", f.name, if target.is_empty() { "(root)" } else { target });
+            }
+            Err(e) => {
+                self.undo.pop();
+                self.status = format!("Could not move {}: {e}", f.name);
             }
         }
     }
@@ -1458,47 +1508,108 @@ impl App {
                     return;
                 }
                 self.checkpoint(&format!("move category {name}"), &[]);
+                for c in self.derived.cats.clone() {
+                    if let Some(tail) = c.strip_prefix(path).filter(|t| t.is_empty() || t.starts_with('/')) {
+                        self.group_alias.insert(format!("c:{new}{tail}"), format!("c:{c}"));
+                    }
+                }
                 self.store.rename_category(path, &new);
                 self.mark_store_changed();
                 self.filters.categories.retain(|c| c != path);
                 self.status = format!("Moved category {name} into {}", if target.is_empty() { "the top level" } else { target });
             }
-            GroupBy::Folder => {
-                let old_abs = self.mounts.abs_of(path);
-                let new_abs = self.mounts.abs_of(target).join(&name);
-                if new_abs == old_abs {
-                    return;
+            GroupBy::Folder => self.request_move(&[(path.to_string(), true)], target),
+        }
+    }
+
+    /// Does the actual disk move of one folder, under `new_name` in the target folder.
+    fn move_folder_exec(&mut self, path: &str, target: &str, new_name: &str) {
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        let old_abs = self.mounts.abs_of(path);
+        let new_abs = self.mounts.abs_of(target).join(new_name);
+        if new_abs == old_abs {
+            return;
+        }
+        if new_abs.starts_with(&old_abs) {
+            self.status = "A folder cannot go inside itself.".into();
+            return;
+        }
+        let (Some(ok), Some(nk), Some(nr)) = (self.mounts.key_of(&old_abs), self.mounts.key_of(&new_abs), self.mounts.rel_of(&new_abs)) else {
+            self.status = "That folder is not connected.".into();
+            return;
+        };
+        self.checkpoint(&format!("move folder {name}"), &[]);
+        match model::move_path(&old_abs, &new_abs) {
+            Ok(()) => {
+                for f in self.files.iter().filter(|f| f.rel == path || f.rel.starts_with(&format!("{path}/"))) {
+                    let tail = &f.key[ok.len().min(f.key.len())..];
+                    self.key_alias.insert(format!("{nk}{tail}"), f.key.clone());
                 }
-                if new_abs.starts_with(&old_abs) {
-                    self.status = "A folder cannot go inside itself.".into();
-                    return;
-                }
-                let (Some(ok), Some(nk), Some(nr)) = (self.mounts.key_of(&old_abs), self.mounts.key_of(&new_abs), self.mounts.rel_of(&new_abs)) else {
-                    self.status = "That folder is not connected.".into();
-                    return;
-                };
-                self.checkpoint(&format!("move folder {name}"), &[]);
-                match model::move_path(&old_abs, &new_abs) {
-                    Ok(()) => {
-                        for f in self.files.iter().filter(|f| f.rel == path || f.rel.starts_with(&format!("{path}/"))) {
-                            let tail = &f.key[ok.len().min(f.key.len())..];
-                            self.key_alias.insert(format!("{nk}{tail}"), f.key.clone());
-                        }
-                        self.store.rekey(&ok, &nk);
-                        self.store.rekey_folder(path, &nr);
-                        self.note_move(old_abs, new_abs);
-                        self.mark_store_changed();
-                        self.filters.folder = None;
-                        self.rescan();
-                        self.status = format!("Moved folder {name} into {}", if target.is_empty() { "the root" } else { target });
-                    }
-                    Err(e) => {
-                        self.undo.pop();
-                        self.status = format!("Could not move {name}: {e}");
-                    }
-                }
+                self.alias_dirs(path, &nr);
+                self.store.rekey(&ok, &nk);
+                self.store.rekey_folder(path, &nr);
+                self.note_move(old_abs, new_abs);
+                self.mark_store_changed();
+                self.filters.folder = None;
+                self.rescan();
+                self.status = format!("Moved folder {name} into {}", if target.is_empty() { "the root" } else { target });
+            }
+            Err(e) => {
+                self.undo.pop();
+                self.status = format!("Could not move {name}: {e}");
             }
         }
+    }
+
+    /// Move files and folders into a real folder. A name that is already taken there gets the next free number
+    /// ("Notes (2).txt"); when that happens the person is asked to confirm first.
+    pub fn request_move(&mut self, items: &[(String, bool)], target: &str) {
+        let tdir = self.mounts.abs_of(target);
+        let mut taken: std::collections::HashSet<String> = std::fs::read_dir(&tdir)
+            .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_lowercase())).collect())
+            .unwrap_or_default();
+        let mut plans: Vec<MovePlan> = Vec::new();
+        for (rel, is_folder) in items {
+            let parent = rel.rsplit_once('/').map(|x| x.0).unwrap_or("");
+            let abs = self.mounts.abs_of(rel);
+            let old_name = if *is_folder { rel.rsplit('/').next().unwrap_or(rel).to_string() } else {
+                match self.index_of(rel) { Some(i) => self.files[i].name.clone(), None => continue }
+            };
+            if parent == target && !self.mounts.is_base(rel) {
+                continue; // already there
+            }
+            if *is_folder && (self.mounts.is_base(rel) || tdir.starts_with(&abs)) {
+                self.status = "A folder cannot go inside itself.".into();
+                continue;
+            }
+            let new_name = unique_name(&old_name, *is_folder, &taken);
+            taken.insert(new_name.to_lowercase());
+            plans.push(MovePlan { rel: rel.clone(), is_folder: *is_folder, target: target.to_string(), old_name, new_name });
+        }
+        if plans.is_empty() {
+            return;
+        }
+        if plans.iter().any(|p| p.old_name != p.new_name) {
+            self.dialog = Some(Dialog::ConfirmMove { plans });
+        } else {
+            self.execute_plans(&plans);
+        }
+    }
+
+    pub fn execute_plans(&mut self, plans: &[MovePlan]) {
+        let before = self.undo.len();
+        for p in plans {
+            if p.is_folder {
+                self.move_folder_exec(&p.rel, &p.target, &p.new_name);
+            } else {
+                self.move_file_exec(&p.rel, &p.target, &p.new_name);
+            }
+        }
+        if plans.len() > 1 {
+            self.merge_undo_since(before, &format!("move {} items", plans.len()));
+            self.status = format!("Moved {} items to {}", plans.len(), if plans[0].target.is_empty() { "(root)" } else { &plans[0].target });
+        }
+        self.list_sel.clear();
     }
 
     /// Fold the undo steps made since `from` into one, so a batch is undone in a single Ctrl+Z.
@@ -1518,13 +1629,21 @@ impl App {
     }
 
     pub fn move_files_as(&mut self, rels: &[String], target: &str, mode: GroupBy) {
-        let before = self.undo.len();
-        for r in rels {
-            self.move_file_as(r, target, mode);
+        match mode {
+            GroupBy::Folder => {
+                let items: Vec<(String, bool)> = rels.iter().map(|r| (r.clone(), false)).collect();
+                self.request_move(&items, target);
+            }
+            GroupBy::Category => {
+                let before = self.undo.len();
+                for r in rels {
+                    self.move_file_as(r, target, mode);
+                }
+                self.merge_undo_since(before, &format!("move {} files", rels.len()));
+                self.list_sel.clear();
+                self.status = format!("Moved {} files to {}", rels.len(), if target.is_empty() { "Uncategorized" } else { target });
+            }
         }
-        self.merge_undo_since(before, &format!("move {} files", rels.len()));
-        self.list_sel.clear();
-        self.status = format!("Moved {} files to {}", rels.len(), if target.is_empty() { "(root)" } else { target });
     }
 
     pub fn delete_files(&mut self, rels: &[String]) {
@@ -1682,6 +1801,33 @@ impl eframe::App for App {
             }
         }
         #[cfg(debug_assertions)]
+        if let Ok(rel) = std::env::var("TXTDECK_SELECT") {
+            if self.selected.is_none() && !self.files.is_empty() {
+                self.selected = Some(rel);
+            }
+        }
+        #[cfg(debug_assertions)]
+        if let Ok(spec) = std::env::var("TXTDECK_TEST_MOVE") {
+            // items (comma-separated, folders end in '/') | target
+            if !self.files.is_empty() && !self.shot_dialog_done {
+                self.shot_dialog_done = true;
+                let (items, target) = spec.split_once('|').unwrap_or((&spec, ""));
+                let items: Vec<(String, bool)> = items.split(',').map(|i| (i.trim_end_matches('/').to_string(), i.ends_with('/'))).collect();
+                self.request_move(&items, target);
+                if let Some(Dialog::ConfirmMove { plans }) = self.dialog.take() {
+                    for p in &plans {
+                        eprintln!("TEST plan: {} -> {}", p.old_name, p.new_name);
+                    }
+                    self.execute_plans(&plans);
+                }
+                eprintln!("TEST move: {} (undo depth {})", self.status, self.undo.len());
+                if std::env::var("TXTDECK_TEST_UNDO").is_ok() {
+                    self.undo();
+                    eprintln!("TEST undo: {}", self.status);
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
         if !self.shot_dialog_done && self.dialog.is_none() {
             match std::env::var("TXTDECK_SHOT_DIALOG").as_deref() {
                 Ok("themes") => {
@@ -1800,6 +1946,18 @@ pub fn rgb(hex: u32) -> Color32 {
 
 #[cfg(test)]
 mod filter_tests {
+    #[test]
+    fn unique_names_are_numbered() {
+        use std::collections::HashSet;
+        let t: HashSet<String> = ["a.txt", "a (2).txt", "dir", "dir (2)", "noext", "x.tar.gz"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(crate::unique_name("b.txt", false, &t), "b.txt");
+        assert_eq!(crate::unique_name("A.txt", false, &t), "A (3).txt");
+        assert_eq!(crate::unique_name("dir", true, &t), "dir (3)");
+        assert_eq!(crate::unique_name("noext", false, &t), "noext (2)");
+        assert_eq!(crate::unique_name("x.tar.gz", false, &t), "x.tar (2).gz");
+        assert_eq!(crate::unique_name("v1.2", true, &t), "v1.2");
+    }
+
     use super::*;
 
     #[test]

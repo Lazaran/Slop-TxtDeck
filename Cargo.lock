@@ -2225,6 +2225,7 @@ dependencies = [
  "egui_dock",
  "log",
  "notify",
+ "png",
  "serde",
  "serde_json",
  "winresource",
