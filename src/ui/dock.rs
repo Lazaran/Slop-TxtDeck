@@ -93,7 +93,10 @@ pub fn windows_from_cfg(cfg: &[WinCfg], main: &DockState<Tab>) -> Vec<Win> {
             continue;
         }
         seen.extend(tabs);
-        out.push(Win { id: n as u64 + 1, dock, spawn_pos: w.pos, spawn_size: w.size, pos: w.pos, size: w.size });
+        // a position that is far off any screen (a minimized window reports one) is forgotten
+        let pos = w.pos.filter(|p| p[0] > -4000.0 && p[1] > -4000.0 && p[0] < 20000.0 && p[1] < 20000.0);
+        let size = [w.size[0].clamp(300.0, 4000.0), w.size[1].clamp(220.0, 4000.0)];
+        out.push(Win { id: n as u64 + 1, dock, spawn_pos: pos, spawn_size: size, pos, size });
     }
     out
 }
@@ -131,19 +134,35 @@ pub fn toggle_tab(app: &mut App, t: Tab) {
     app.dock.get_or_insert_with(default_dock).push_to_focused_leaf(t);
 }
 
-fn new_window(app: &mut App, tab: Tab, pos: Option<Pos2>) {
+/// Where the main window is on the screen, and how big the screen is.
+#[derive(Clone, Copy)]
+struct Origin {
+    min: Pos2,
+    monitor: egui::Vec2,
+}
+
+/// `pos` is relative to the main window; windows want screen coordinates, kept inside the screen.
+fn new_window(app: &mut App, tab: Tab, pos: Option<Pos2>, o: Origin) {
     app.next_win += 1;
     let size = default_size(tab);
-    let spawn_pos = pos.map(|p| [p.x - 60.0, p.y - 18.0]);
+    let n = app.windows.len() as f32;
+    let rel = pos.map(|p| p - egui::vec2(60.0, 18.0)).unwrap_or(Pos2::new(140.0 + 30.0 * n, 110.0 + 30.0 * n));
+    let mut p = [o.min.x + rel.x, o.min.y + rel.y];
+    if o.monitor.x > 400.0 && o.monitor.y > 300.0 {
+        p[0] = p[0].clamp(0.0, (o.monitor.x - size[0]).max(0.0));
+        p[1] = p[1].clamp(0.0, (o.monitor.y - size[1]).max(0.0));
+    }
+    let spawn_pos = Some(p);
+    log::info!(target: "txtdeck", "new window {} for {:?} at {:?} size {:?} (main at {:?}, screen {:?})", app.next_win, tab, p, size, o.min, o.monitor);
     app.windows.push(Win { id: app.next_win, dock: DockState::new(vec![tab]), spawn_pos, spawn_size: size, pos: spawn_pos, size });
 }
 
-fn apply_cmds(app: &mut App) {
+fn apply_cmds(app: &mut App, o: Origin) {
     for c in std::mem::take(&mut app.dock_cmds) {
         match c {
             Cmd::NewWindow(t, pos) => {
                 if take_tab(app, t) {
-                    new_window(app, t, pos);
+                    new_window(app, t, pos, o);
                 }
             }
             Cmd::ToMain(t) => {
@@ -256,7 +275,6 @@ impl TabViewer for Viewer<'_> {
                 super::cards_view(app, ui, th);
             }
             Tab::Cloud => {
-                cloud_toolbar(app, ui, th);
                 cloud_view::cloud_view(app, ui, th);
             }
             Tab::List => {
@@ -294,19 +312,6 @@ fn cards_toolbar(app: &mut App, ui: &mut Ui, th: &Theme) {
     } else {
         ui.add_space(4.0);
     }
-}
-
-fn cloud_toolbar(app: &mut App, ui: &mut Ui, th: &Theme) {
-    ui.horizontal(|ui| {
-        let mut g = app.cfg.group_by;
-        ui.label(RichText::new("Clouds by").size(12.0).color(th.muted));
-        if super::segmented(ui, th, &mut g, &[(crate::GroupBy::Folder, "Folders"), (crate::GroupBy::Category, "Categories")]) {
-            app.cfg.group_by = g;
-            app.dirty = true;
-            app.save_config();
-        }
-    });
-    ui.add_space(4.0);
 }
 
 fn list_toolbar(app: &mut App, ui: &mut Ui, th: &Theme) {
@@ -404,6 +409,12 @@ fn show_window(app: &mut App, w: &mut Win, ctx: &egui::Context, th: &Theme, clos
         if warm == 2 || warm == 10 {
             ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Visible(true));
         }
+        if warm == 3 {
+            if let Some(p) = w.spawn_pos {
+                ctx.send_viewport_cmd_to(id, egui::ViewportCommand::OuterPosition(egui::pos2(p[0], p[1])));
+            }
+            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+        }
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(500));
     ctx.show_viewport_immediate(id, b, |ui, _class| {
@@ -413,6 +424,10 @@ fn show_window(app: &mut App, w: &mut Win, ctx: &egui::Context, th: &Theme, clos
         });
         if close {
             closed.push(wid);
+        }
+        if warm == 1 || warm == 5 || warm == 30 {
+            let ppp = ui.ctx().pixels_per_point();
+            log::info!(target: "txtdeck", "window {wid} frame {warm}: outer {outer:?} inner {inner:?} scale {ppp} close_requested {close}");
         }
         if let Some(r) = outer {
             w.pos = Some([r.min.x, r.min.y]);
@@ -431,6 +446,10 @@ pub fn show(app: &mut App, ui: &mut Ui, th: &Theme) {
         app.windows.clear();
         app.dock_reset = false;
     }
+    let origin = ctx.input(|i| {
+        let v = i.viewport();
+        Origin { min: v.outer_rect.map(|r| r.min).unwrap_or(Pos2::ZERO), monitor: v.monitor_size.unwrap_or(egui::Vec2::ZERO) }
+    });
     let mut dock = app.dock.take().unwrap_or_else(default_dock);
     if app.focus_search && !tab_open(app, Tab::Filters) && dock.find_tab(&Tab::Filters).is_none() {
         dock.push_to_focused_leaf(Tab::Filters);
@@ -468,10 +487,10 @@ pub fn show(app: &mut App, ui: &mut Ui, th: &Theme) {
     for (tabs, pos) in torn {
         for (n, t) in tabs.into_iter().enumerate() {
             let off = n as f32 * 24.0;
-            new_window(app, t, pos.map(|p| p + egui::vec2(off, off)));
+            new_window(app, t, pos.map(|p| p + egui::vec2(off, off)), origin);
         }
     }
-    apply_cmds(app);
+    apply_cmds(app, origin);
     app.windows.retain(|w| w.dock.iter_all_tabs().next().is_some());
 
     // save the arrangement when it changed

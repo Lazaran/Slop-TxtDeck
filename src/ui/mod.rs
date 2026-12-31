@@ -697,6 +697,7 @@ fn cards_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                         &resp,
                         CardData {
                             f,
+                            tag_cols: tags.iter().map(|t| tag_color(&app.store, t)).collect(),
                             tags,
                             cat,
                             cat_color: cat_color(th, &d, d.cat_of[i]),
@@ -735,6 +736,7 @@ fn cards_view(app: &mut App, ui: &mut Ui, th: &Theme) {
 struct CardData<'a> {
     f: &'a FileRec,
     tags: Vec<&'a str>,
+    tag_cols: Vec<Color32>,
     cat: Option<&'a str>,
     cat_color: Color32,
     selected: bool,
@@ -785,7 +787,6 @@ fn paint_card(ui: &mut Ui, th: &Theme, rect: Rect, resp: &egui::Response, c: Car
     title.wrap.break_anywhere = true;
     title.wrap.overflow_character = Some('…');
     title.append(&c.f.stem, 0.0, egui::TextFormat { font_id: FontId::proportional(16.0), color: col(th.text), ..Default::default() });
-    title.append(&c.f.ext, 2.0, egui::TextFormat { font_id: FontId::monospace(11.0), color: col(th.muted), ..Default::default() });
     let g = p.layout_job(title);
     let gh = g.size().y;
     p.galley(pos2(x0, y), g, th.text);
@@ -803,15 +804,16 @@ fn paint_card(ui: &mut Ui, th: &Theme, rect: Rect, resp: &egui::Response, c: Car
     // tags
     let ty = rect.bottom() - 58.0;
     let mut tx = x0;
-    for t in c.tags.iter().take(6) {
-        let g = p.layout_no_wrap(format!("#{t}"), FontId::proportional(11.0), col(th.text));
+    for (k, t) in c.tags.iter().enumerate().take(6) {
+        let tc = c.tag_cols.get(k).copied().unwrap_or(th.text);
+        let g = p.layout_no_wrap(format!("#{t}"), FontId::proportional(11.0), col(tc));
         let tw = g.size().x + 14.0;
         if tx + tw > x0 + w - if c.broken > 0 { 74.0 } else { 0.0 } {
             break;
         }
         let tr = Rect::from_min_size(pos2(tx, ty), vec2(tw, 20.0));
-        p.rect_filled(tr, 5.0, col(if th.dark { rgb(0x1e2528) } else { rgb(0xe6e2d6) }));
-        p.galley(pos2(tx + 7.0, ty + 3.0), g, th.text);
+        p.rect_filled(tr, 5.0, col(alpha(tc, if th.dark { 0.16 } else { 0.14 })));
+        p.galley(pos2(tx + 7.0, ty + 3.0), g, tc);
         tx += tw + 5.0;
     }
     if c.broken > 0 {
@@ -848,7 +850,7 @@ fn detail(app: &mut App, ui: &mut Ui, th: &Theme) {
 
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         caption(ui, th, "SELECTED");
-        ui.label(RichText::new(&f.name).size(21.0).strong());
+        ui.label(RichText::new(&f.stem).size(21.0).strong());
         ui.add_space(4.0);
         let label = match app.cfg.editor {
             Editor::Notepad => "Open in Notepad",

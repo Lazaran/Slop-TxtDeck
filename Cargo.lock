@@ -2223,6 +2223,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui_dock",
+ "log",
  "notify",
  "serde",
  "serde_json",

@@ -181,7 +181,7 @@ fn prefs_menu(app: &mut App, ui: &mut Ui) {
     ui.menu_button("Cloud file placement", |ui| {
         let before = app.cfg.cloud_layout;
         ui.radio_value(&mut app.cfg.cloud_layout, cloud::PosMode::Linked, "Linked files cluster together");
-        ui.radio_value(&mut app.cfg.cloud_layout, cloud::PosMode::Age, "By age (newest in the middle)");
+        ui.radio_value(&mut app.cfg.cloud_layout, cloud::PosMode::Age, "By age (created + modified, newest in the middle)");
         ui.radio_value(&mut app.cfg.cloud_layout, cloud::PosMode::Spiral, "Even spiral in name order");
         if before != app.cfg.cloud_layout {
             changed = true;

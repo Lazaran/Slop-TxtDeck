@@ -8,7 +8,7 @@ use eframe::egui::{self, Key, RichText, Ui};
 fn menu_text(ui: &mut Ui, salt: &str, hint: &str) -> (String, bool) {
     let id = ui.id().with(("menu_text", salt));
     let mut txt: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
-    let r = ui.add(egui::TextEdit::singleline(&mut txt).desired_width(210.0).hint_text(hint));
+    let r = ui.add(egui::TextEdit::singleline(&mut txt).desired_width(f32::INFINITY).hint_text(hint));
     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
     let out = txt.clone();
     ui.data_mut(|d| {
@@ -47,6 +47,9 @@ pub fn item_menu(app: &mut App, ui: &mut Ui, th: &Theme, rel: &str) {
 
     // ---- category
     ui.menu_button("Category", |ui| {
+        // a fixed width, so that what is drawn and what counts as "inside the menu" are the same size
+        ui.set_min_width(260.0);
+        ui.set_max_width(260.0);
         let cur = app.store.meta(&f.key).and_then(|m| m.category.clone());
         let mut pick: Option<Option<String>> = None;
         egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
@@ -77,6 +80,9 @@ pub fn item_menu(app: &mut App, ui: &mut Ui, th: &Theme, rel: &str) {
 
     // ---- tags: tick or untick any existing tag, or add a new one
     ui.menu_button("Tags", |ui| {
+        // a fixed width, so that what is drawn and what counts as "inside the menu" are the same size
+        ui.set_min_width(260.0);
+        ui.set_max_width(260.0);
         let mine: Vec<String> = app.store.meta(&f.key).map(|m| m.tags.iter().cloned().collect()).unwrap_or_default();
         let mut toggle: Option<(String, bool)> = None;
         egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
@@ -112,6 +118,9 @@ pub fn item_menu(app: &mut App, ui: &mut Ui, th: &Theme, rel: &str) {
 
     // ---- links
     ui.menu_button("Links", |ui| {
+        // a fixed width, so that what is drawn and what counts as "inside the menu" are the same size
+        ui.set_min_width(260.0);
+        ui.set_max_width(260.0);
         let block = app.block_links(i);
         let (q, _) = menu_text(ui, "linkq", "Link this file to…  (type a name)");
         let q = q.trim().to_lowercase();
@@ -170,6 +179,9 @@ pub fn item_menu(app: &mut App, ui: &mut Ui, th: &Theme, rel: &str) {
 
     // ---- colors
     ui.menu_button("Colors", |ui| {
+        // a fixed width, so that what is drawn and what counts as "inside the menu" are the same size
+        ui.set_min_width(260.0);
+        ui.set_max_width(260.0);
         if ui.button("Point color…").clicked() {
             open_color(app, th, ColorTarget::Point(f.key.clone()));
             ui.close();

@@ -457,7 +457,7 @@ pub fn derive(
     let mut age: Vec<f32> = vec![0.0; n];
     if cfg.cloud_layout == cloud::PosMode::Age && n > 1 {
         let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(files[i].mtime));
+        order.sort_by_key(|&i| std::cmp::Reverse(files[i].mtime + files[i].created.min(files[i].mtime)));
         for (rank, &i) in order.iter().enumerate() {
             age[i] = rank as f32 / (n - 1) as f32;
         }
@@ -470,7 +470,7 @@ pub fn derive(
         groups.iter().map(|g| g.parent).collect::<Vec<_>>().hash(&mut h);
         links.hash(&mut h);
         if cfg.cloud_layout == cloud::PosMode::Age {
-            files.iter().map(|x| x.mtime).collect::<Vec<_>>().hash(&mut h);
+            files.iter().map(|x| (x.mtime, x.created)).collect::<Vec<_>>().hash(&mut h);
         }
         h.finish()
     };
@@ -1472,7 +1472,41 @@ impl eframe::App for App {
     }
 }
 
+/// Writes warnings and errors (ours and eframe's) to `txtdeck.log` next to the settings file,
+/// so that a window that misbehaves leaves a trace even in the release build.
+struct FileLog(std::sync::Mutex<std::fs::File>);
+
+impl log::Log for FileLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Warn || m.target().starts_with("txtdeck")
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            use std::io::Write;
+            if let Ok(mut f) = self.0.lock() {
+                let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let _ = writeln!(f, "[{t}] {} {}: {}", r.level(), r.target(), r.args());
+            }
+        }
+    }
+    fn flush(&self) {}
+}
+
+fn init_log() {
+    let path = config_path().with_file_name("txtdeck.log");
+    if std::fs::metadata(&path).map(|m| m.len() > 200_000).unwrap_or(false) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        if log::set_boxed_logger(Box::new(FileLog(std::sync::Mutex::new(f)))).is_ok() {
+            log::set_max_level(log::LevelFilter::Info);
+            log::info!(target: "txtdeck", "started, version {}", env!("CARGO_PKG_VERSION"));
+        }
+    }
+}
+
 fn main() -> eframe::Result {
+    init_log();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("TxtDeck")

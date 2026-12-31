@@ -252,9 +252,8 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                     let max_name = (rect.left() + 12.0 + c_name - x0 - 8.0).max(40.0);
                     if gw <= max_name {
                         p.galley(pos2(x0, rect.center().y - g.size().y / 2.0), g, th.text);
-                        p.text(pos2(x0 + gw + 2.0, rect.center().y + 1.0), Align2::LEFT_CENTER, &f.ext, FontId::monospace(11.0), th.muted.gamma_multiply(fade));
                     } else {
-                        let mut job = egui::text::LayoutJob::simple(f.name.clone(), FontId::proportional(14.0), th.text.gamma_multiply(fade), max_name);
+                        let mut job = egui::text::LayoutJob::simple(f.stem.clone(), FontId::proportional(14.0), th.text.gamma_multiply(fade), max_name);
                         job.wrap.max_rows = 1;
                         job.wrap.break_anywhere = true;
                         job.wrap.overflow_character = Some('…');
@@ -275,13 +274,18 @@ pub fn list_view(app: &mut App, ui: &mut Ui, th: &Theme) {
                     }
                     x += c_cat;
                     if let Some(m) = meta {
-                        let txt = m.tags.iter().map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ");
-                        let mut job = egui::text::LayoutJob::simple(txt, FontId::proportional(12.5), chip_text_color(th).gamma_multiply(fade), c_tags - 12.0);
-                        job.wrap.max_rows = 1;
-                        job.wrap.break_anywhere = true;
-                        job.wrap.overflow_character = Some('…');
-                        let g = p.layout_job(job);
-                        p.galley(pos2(x, rect.center().y - g.size().y / 2.0), g, th.text);
+                        let mut tx = x;
+                        for t in &m.tags {
+                            let tc = super::tag_color(&app.store, t);
+                            let g = p.layout_no_wrap(format!("#{t}"), FontId::proportional(12.5), tc.gamma_multiply(fade));
+                            if tx + g.size().x > x + c_tags - 12.0 {
+                                p.text(pos2(tx, rect.center().y), Align2::LEFT_CENTER, "…", FontId::proportional(12.5), th.muted.gamma_multiply(fade));
+                                break;
+                            }
+                            let w = g.size().x;
+                            p.galley(pos2(tx, rect.center().y - g.size().y / 2.0), g, tc);
+                            tx += w + 9.0;
+                        }
                     }
                     x += c_tags;
                     {

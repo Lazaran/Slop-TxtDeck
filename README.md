@@ -63,3 +63,7 @@ copy). Undoing or redoing a move flies the points to their places in the Cloud, 
 
 ## Notes for builders
 `vendor/egui_dock` is egui_dock 0.23 with one change: the 2 px strip it draws under the active tab is removed.
+
+## If a window misbehaves
+TxtDeck writes warnings and window events to `txtdeck.log`, next to its settings file (`txtdeck-settings.json`, which sits
+beside the .exe when that folder is writable). Send that file along with a description of what you see.

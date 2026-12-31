@@ -158,12 +158,11 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     let pr = Projector::new(&app.cam, ext, (rect.center().x, rect.center().y), (rect.width(), rect.height()));
     let pts: Vec<Projected> = lay.node_pos.iter().map(|&p| pr.project(p)).collect();
     let gpts: Vec<Projected> = lay.centers.iter().map(|&p| pr.project(p)).collect();
-    // point size is in scene units like everything else, so it grows and shrinks with the zoom exactly
-    // as the gaps between points do; only the perspective (nearer = bigger) changes it when rotating
-    let zoom_k = app.cam.zoom;
+    // point size is fixed on screen: the same at every zoom and angle
     let node_r = |i: usize| -> f32 {
         let norm = (files[i].size as f32 + 1.0).ln() / (d.max_size as f32 + 1.0).ln();
-        ((3.4 + 6.4 * norm) * pts[i].s * zoom_k).clamp(1.6, 64.0)
+        // the same size at every zoom and angle: zooming in only spreads the points apart
+        3.4 + 6.4 * norm
     };
     let store_has = |prefix: &str| app.store.colors.keys().any(|k| k.starts_with(prefix));
     let has_link_colors = store_has("link:");
@@ -600,15 +599,53 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         ui.ctx().request_repaint();
     }
 
-    // hover label (names are only ever shown on hover)
+    // hover: the name above the point, its category above that, its tags in a ring around it; all the same size
     if let Hit::Node(i) = hit {
         let c = pts[i].xy();
-        let g = painter.layout_no_wrap(files[i].name.clone(), FontId::proportional(13.0), th.text);
-        let pad = vec2(8.0, 4.0);
-        let r = Rect::from_center_size(pos2(c.x, c.y - node_r(i) - 20.0), g.size() + pad * 2.0);
-        painter.rect_filled(r, 6.0, if th.dark { rgb(0x1a2023) } else { rgb(0xffffff) });
-        painter.rect_stroke(r, 6.0, Stroke::new(1.0, th.line), StrokeKind::Inside);
-        painter.galley(r.min + pad, g, th.text);
+        let r0 = node_r(i);
+        let bg = if th.dark { rgb(0x1a2023) } else { rgb(0xffffff) };
+        let pill = |pos: Pos2, anchor: Align2, text: &str, col: Color32, line: Color32| -> Rect {
+            let g = painter.layout_no_wrap(text.to_string(), FontId::proportional(12.5), col);
+            let size = vec2(g.size().x + 16.0, 24.0);
+            let r = anchor.anchor_size(pos, size);
+            painter.rect_filled(r, 12.0, bg);
+            painter.rect_stroke(r, 12.0, Stroke::new(1.0, line), StrokeKind::Inside);
+            painter.galley(pos2(r.left() + 8.0, r.center().y - g.size().y / 2.0), g, col);
+            r
+        };
+        let name_r = pill(pos2(c.x, c.y - r0 - 10.0), Align2::CENTER_BOTTOM, &files[i].stem, th.text, th.line);
+        let meta = app.store.meta(&files[i].key);
+        if let Some(cat) = meta.and_then(|m| m.category.clone()) {
+            let cc = cat_color(th, &d, d.cat_of[i]);
+            pill(pos2(c.x, name_r.top() - 4.0), Align2::CENTER_BOTTOM, cat.rsplit('/').next().unwrap_or(&cat), cc, cc);
+        }
+        if let Some(m) = meta {
+            let tags: Vec<&String> = m.tags.iter().collect();
+            let shown = tags.len().min(8);
+            let extra = tags.len() - shown;
+            let count = shown + usize::from(extra > 0);
+            for k in 0..count {
+                // a ring from just right of the name round the bottom to just left of it
+                let th_a = (-35.0 + 250.0 * (k as f32 + 0.5) / count as f32).to_radians();
+                let dir = vec2(th_a.cos(), th_a.sin());
+                let pos = c + dir * (r0 + 14.0);
+                let anchor = if dir.x > 0.35 {
+                    Align2::LEFT_CENTER
+                } else if dir.x < -0.35 {
+                    Align2::RIGHT_CENTER
+                } else if dir.y > 0.0 {
+                    Align2::CENTER_TOP
+                } else {
+                    Align2::CENTER_BOTTOM
+                };
+                if k < shown {
+                    let col = tag_color(&app.store, tags[k]);
+                    pill(pos, anchor, &format!("#{}", tags[k]), col, col);
+                } else {
+                    pill(pos, anchor, &format!("+{extra}"), th.muted, th.line);
+                }
+            }
+        }
     }
     painter.text(
         pos2(rect.left() + 14.0, rect.bottom() - 12.0),
@@ -618,10 +655,38 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
         th.muted,
     );
 
-    // buttons
-    let br = Rect::from_min_size(pos2(rect.right() - 112.0, rect.top() + 12.0), vec2(100.0, 32.0));
-    if ui.put(br, Button::new("Reset view")).clicked() {
-        app.cam_anim = Some((app.cam.clone(), cloud::Camera::default(), ui.input(|i| i.time)));
+    // buttons: how clouds are grouped, and the view reset
+    {
+        // right-aligned: the bar's width is measured on one frame and used on the next
+        let wid = egui::Id::new("cloud-bar-width");
+        let bw: f32 = ui.ctx().data(|d| d.get_temp(wid)).unwrap_or(420.0);
+        let bar = Rect::from_min_max(pos2((rect.right() - 12.0 - bw - 2.0).max(rect.left() + 12.0), rect.top() + 10.0), pos2(rect.right() - 12.0, rect.top() + 52.0));
+        let mut reset = false;
+        let mut g = app.cfg.group_by;
+        let mut changed = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Min)), |ui| {
+            let fr = egui::Frame::new().fill(th.panel.gamma_multiply(0.92)).corner_radius(20).inner_margin(egui::Margin::symmetric(8, 4)).stroke(Stroke::new(1.0, th.line)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Clouds by").size(12.0).color(th.muted));
+                    changed = super::segmented(ui, th, &mut g, &[(crate::GroupBy::Folder, "Folders"), (crate::GroupBy::Category, "Categories")]);
+                    ui.add_space(4.0);
+                    reset = super::chip(ui, th, "Reset view", false, None).clicked();
+                });
+            });
+            let w = fr.response.rect.width();
+            ui.ctx().data_mut(|d| d.insert_temp(wid, w));
+            if (w - bw).abs() > 1.0 {
+                ui.ctx().request_repaint();
+            }
+        });
+        if changed {
+            app.cfg.group_by = g;
+            app.dirty = true;
+            app.save_config();
+        }
+        if reset {
+            app.cam_anim = Some((app.cam.clone(), cloud::Camera::default(), ui.input(|i| i.time)));
+        }
     }
 
     // clicks
@@ -640,7 +705,7 @@ pub fn cloud_view(app: &mut App, ui: &mut Ui, th: &Theme) {
     }
 
     // tooltip
-    if hit != Hit::None && !resp.dragged() && !dragging {
+    if hit != Hit::None && !matches!(hit, Hit::Node(_)) && !resp.dragged() && !dragging {
         if let Some(pt) = ui.input(|i| i.pointer.hover_pos()) {
             let mut pos = pt + vec2(18.0, 18.0);
             if pos.x + 280.0 > rect.right() {
